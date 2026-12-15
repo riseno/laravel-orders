@@ -190,10 +190,6 @@ impl Order {
     /// locks the order's row, so changes to one order take turns on every server and each sees
     /// the last one's work. The order is read again after, with its lines, so it's what's saved.
     /// Another organization's order locks no row: [`Error::NotFound`].
-    #[allow(
-        dead_code,
-        reason = "steps 3 and 4 build payment, fulfilment and refunds on it"
-    )]
     pub(crate) async fn change<T, F, W>(&mut self, work: W) -> laravel::Result<T>
     where
         T: Send,

@@ -2,6 +2,7 @@
 
 mod address;
 pub(crate) mod clock;
+mod fulfil;
 mod history;
 mod line;
 mod new_order;
@@ -11,6 +12,7 @@ mod place;
 mod status;
 
 pub use address::{Address, ShippingMethod};
+pub use fulfil::PendingFulfilment;
 pub use history::{OrderAction, OrderHistory};
 pub use line::OrderLine;
 pub use new_order::{NewLine, NewOrder};
