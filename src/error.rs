@@ -39,6 +39,15 @@ pub enum Error {
     #[status(404)]
     NotFound,
 
+    /// With the `organization` feature, no shop was current, so a lookup by id or number found
+    /// only the orders placed outside any shop. A webhook or a job has no shop of its own: run the
+    /// lookup in `shop.execute(..)`, with the shop from the gateway's metadata or the job's.
+    #[error(
+        "No shop is current, so only orders placed outside any shop were looked in: run it in shop.execute(..), with the shop from your gateway's metadata in a webhook, or put laravel-organization's IdentifyOrganization middleware on the route"
+    )]
+    #[status(404)]
+    NoShop,
+
     /// The order has no line `line`: it's another order's.
     #[error(
         "Line {line} isn't in the order: it's another order's; read the line ids from order.lines"
@@ -115,6 +124,16 @@ pub enum Error {
     Money(#[from] laravel_currency::Error),
 }
 
+/// [`Error::NoShop`] when no shop is current, so a lookup that finds nothing says why, else
+/// [`Error::NotFound`].
+pub(crate) fn not_found() -> Error {
+    #[cfg(feature = "organization")]
+    if laravel_organization::Organization::current().is_none() {
+        return Error::NoShop;
+    }
+    Error::NotFound
+}
+
 impl Error {
     /// The error of a setting that's wrong, as `message` says.
     pub(crate) fn config(setting: &str, message: impl Into<String>) -> Self {
@@ -146,7 +165,7 @@ impl Error {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            Self::NotFound => "We can't find that order.".to_owned(),
+            Self::NotFound | Self::NoShop => "We can't find that order.".to_owned(),
             Self::LineNotFound { .. } => "That item isn't in this order.".to_owned(),
             Self::Cancelled => "This order has been cancelled.".to_owned(),
             Self::NotPaid => "This order hasn't been paid for yet.".to_owned(),
@@ -197,9 +216,12 @@ impl Error {
     }
 }
 
-/// The checks of [`OrderError`], one per variant, each with its doc comment and example.
+/// The checks of [`OrderError`], each of a variant, or two, with its doc comment and example, and
+/// the code a client gets: the check's name without `is_`, unless it's given.
 macro_rules! checks {
-    ($($method:ident => $variant:ident,)*) => {
+    (@code $method:ident) => { &stringify!($method)[3..] };
+    (@code $method:ident $code:literal) => { $code };
+    ($($method:ident => $variant:ident $(| $also:ident)? $(as $code:literal)?,)*) => {
         /// Checks on a `laravel::Error` for each error, so the common case needs no `match`:
         /// `error.is_cancelled()`. It's in the prelude. [`Error::from_laravel`] gets the error
         /// back, to match on its fields. No check shares a name with a sibling package's, so
@@ -222,7 +244,7 @@ macro_rules! checks {
         /// ```
         pub trait OrderError {
             $(
-                #[doc = concat!("Whether this is [`Error::", stringify!($variant), "`].")]
+                #[doc = concat!("Whether this is [`Error::", stringify!($variant), "`]", $(" or [`Error::", stringify!($also), "`]",)? ".")]
                 ///
                 /// ```
                 /// use laravel_orders::prelude::*;
@@ -236,17 +258,19 @@ macro_rules! checks {
         impl Error {
             /// The error's name for a client, as JSON's `error` gives it: its check's name
             /// without `is_`, such as `order_not_found` for
-            /// [`is_order_not_found`](OrderError::is_order_not_found).
+            /// [`is_order_not_found`](OrderError::is_order_not_found), but `invalid` for
+            /// [`is_invalid_argument`](OrderError::is_invalid_argument), as the siblings name it.
             ///
             /// ```
             /// use laravel_orders::Error;
             ///
             /// assert_eq!(Error::NotFound.code(), "order_not_found");
+            /// assert_eq!(Error::NoShop.code(), "order_not_found");
             /// ```
             #[must_use]
             pub fn code(&self) -> &'static str {
                 match self {
-                    $(Self::$variant { .. } => &stringify!($method)[3..],)*
+                    $(Self::$variant { .. } $(| Self::$also { .. })? => checks!(@code $method $($code)?),)*
                 }
             }
         }
@@ -254,7 +278,7 @@ macro_rules! checks {
         impl OrderError for laravel::Error {
             $(
                 fn $method(&self) -> bool {
-                    matches!(self.downcast_ref(), Some(Error::$variant { .. }))
+                    matches!(self.downcast_ref(), Some(Error::$variant { .. } $(| Error::$also { .. })?))
                 }
             )*
         }
@@ -262,14 +286,14 @@ macro_rules! checks {
 }
 
 checks! {
-    is_order_not_found => NotFound,
+    is_order_not_found => NotFound | NoShop,
     is_order_line_not_found => LineNotFound,
     is_cancelled => Cancelled,
     is_not_paid => NotPaid,
     is_not_cancellable => NotCancellable,
     is_amount_mismatch => AmountMismatch,
     is_refund_too_large => RefundTooLarge,
-    is_invalid_argument => Invalid,
+    is_invalid_argument => Invalid as "invalid",
     is_orders_misconfigured => Config,
     is_money_rejected => Money,
 }
@@ -301,6 +325,7 @@ mod tests {
             json!({ "message": "We can't find that order.", "error": "order_not_found" }),
             "nothing says whose the order is"
         );
+        assert_eq!(Error::NoShop.body(), Error::NotFound.body());
         assert_eq!(
             Error::LineNotFound { line: 3 }.body(),
             json!({ "message": "That item isn't in this order.", "error": "order_line_not_found", "line": 3 })
@@ -319,7 +344,7 @@ mod tests {
                 "Order::place(..) has no lines: add one with .line(..)"
             )
             .body(),
-            json!({ "message": "An order needs at least one item.", "error": "invalid_argument" }),
+            json!({ "message": "An order needs at least one item.", "error": "invalid" }),
             "the customer is told why, and the developer's message stays in the log"
         );
         assert_eq!(

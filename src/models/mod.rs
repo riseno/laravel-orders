@@ -18,6 +18,8 @@ pub use cancel::PendingCancel;
 pub use fulfil::PendingFulfilment;
 pub use history::{OrderAction, OrderHistory};
 pub use line::OrderLine;
+#[cfg(feature = "cart")]
+pub(crate) use new_order::is_email;
 pub use new_order::{NewLine, NewOrder};
 pub use numbers::Numbering;
 pub(crate) use numbers::{NumberFn, Numbers};

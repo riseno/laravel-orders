@@ -72,22 +72,42 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 laravel-orders = "0.1"
 # from a cart, with its stock, codes, shipping or shops: features = ["cart", "inventory", "discount", "shipping", "organization"]
 laravel-currency = "0.1"               # Money
+
+[dev-dependencies]
+laravel-orders = { version = "0.1", features = ["testing"] }   # order.expire_now(), for tests only
 ```
 
 ```rust,no_run
+# #[cfg(all(feature = "cart", feature = "inventory", feature = "discount", feature = "shipping", feature = "organization"))]
+# mod example {
 # use laravel::Application;
 # use laravel_orders::prelude::*;
-// src/app.rs
+use laravel_cart::CartServiceProvider;
+use laravel_discount::DiscountServiceProvider;
+use laravel_inventory::InventoryServiceProvider;
+use laravel_organization::OrganizationServiceProvider;
+use laravel_shipping_calculator::ShippingServiceProvider;
+# #[laravel::model::model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+# impl laravel_organization::prelude::HasOrganizations for User {}
+
+# fn example() {
+// src/app.rs: each feature's package before the orders', in this order
 Application::configure().with_providers(|providers| {
+    providers.add(OrganizationServiceProvider::<User>::new());   // organization
+    providers.add(InventoryServiceProvider::new());              // inventory
+    providers.add(DiscountServiceProvider::new());               // discount
+    providers.add(ShippingServiceProvider::new());               // shipping
+    providers.add(CartServiceProvider::new());                   // cart
     providers.add(OrdersServiceProvider::new());
 });
+# }
+# }
 ```
 
 Then `laravel migrate`: the package keeps nine tables, `orders`, `order_lines`, `order_history`,
 `order_payments`, `order_refunds`, `order_refund_lines`, `order_numbers`, `orders_outbox` and
-`orders_inbox`. It needs Laravel Rust 0.3 with a database (SQLite, PostgreSQL or MySQL). With a
-feature, register its package's provider before the orders': laravel-cart's, laravel-inventory's,
-laravel-discount's or laravel-shipping-calculator's, as their READMEs say.
+`orders_inbox`. It needs Laravel Rust 0.3 with a database (SQLite, PostgreSQL or MySQL). Leave out
+the providers of the features you don't turn on; each package's README says what else it needs.
 
 ## Place an order
 
@@ -134,6 +154,10 @@ use laravel_orders::prelude::*;
 # async fn example() -> laravel::Result<()> {
 let mut cart = Cart::for_user(42).await?;
 let order = cart.checkout(async |checkout: Checkout| Order::place(checkout).await).await?;
+// Or with an email of your own, which wins over the user's
+let order = cart
+    .checkout(async |checkout: Checkout| Order::place(NewOrder::from(checkout).email("ada@example.com")).await)
+    .await?;
 # Ok(()) }
 # }
 ```
@@ -144,7 +168,14 @@ let order = cart.checkout(async |checkout: Checkout| Order::place(checkout).awai
   for as long as it waits for payment plus a minute, or 30 days if it never expires. With
   `shipping`, it confirms the chosen option first: one that's gone or repriced is
   laravel-shipping-calculator's error, and rolls the checkout back with the cart open.
-- A cart becomes one order: placing a second from one checkout is refused with `Invalid`.
+- The order takes its email from the cart's user: the `email` of your `users` table's row with
+  the cart's `user_id`, as Laravel's has it. `NewOrder::from(checkout).email(..)` gives another,
+  and wins. With your users elsewhere, or an email that isn't an address, the order has none: give
+  it with `.email(..)`.
+- A cart becomes one order: placing a second from one checkout is refused with `Invalid`. A
+  customer's repeated checkout, from a double click or a retry, is refused by laravel-cart, by
+  timing: `Closed` when it read the cart before the first committed, and `Order::for_cart(&cart)`
+  finds the order to answer with; or `Empty` after, as their cart is then a new, empty one.
 - Turn on laravel-orders' feature for each of laravel-cart's: a checkout with a discount or
   shipping that laravel-orders' features leave out is refused with `Config`, which names the
   feature to enable, rather than charging more than the cart said.
@@ -163,6 +194,24 @@ ORDERS_NUMBER_FORMAT=dated        # 2026-000001: from 1 each year
 # use laravel_orders::prelude::*;
 // Or your own, given the shop's next sequential number and the year
 OrdersServiceProvider::new().numbers(|n| format!("WEB-{}-{:05}", n.year, n.sequence));
+```
+
+The format is the app's, with no setting per shop. With the `organization` feature, the shop is
+current in `.numbers(..)`, so a format of your own can differ by shop:
+
+```rust,no_run
+# #[cfg(feature = "organization")]
+# mod example {
+# use laravel_orders::prelude::*;
+use laravel_organization::Organization;
+
+# fn example() {
+OrdersServiceProvider::new().numbers(|n| match Organization::current() {
+    Some(shop) if shop.slug == "beta" => format!("BETA-{}-{:05}", n.year, n.sequence),
+    _ => format!("#{}", n.sequence),
+});
+# }
+# }
 ```
 
 A number is unique in its shop on any number of servers. Sequential and dated numbers have no
@@ -184,7 +233,9 @@ days, and 0 never. `expires_at` is the database's clock plus the time, so every 
 
 `orders:expire` runs every minute on its own, and cancels each unpaid order past its
 `expires_at`, releasing its stock holds and code reservations; on any number of servers each
-order expires once. It needs the scheduler's cron entry:
+order expires once. An order that fails to expire is logged at `error`, with its id and why, the
+rest expire, and the run exits non-zero; the next run tries it again. It needs the scheduler's
+cron entry:
 
 ```text
 * * * * * cd /path/to/your-app && ./your-app schedule:run >> /dev/null 2>&1
@@ -208,20 +259,39 @@ An id from a request reaches only that customer's order in that shop. Another cu
 "not found", not "forbidden", so ids can't be probed. `OrderPolicy` says the same for
 `authorize`.
 
+A number in a URL needs encoding, `/orders/%231001`, as `#` starts the URL's fragment, and
+`/orders/#1001` sends no number. Or give shops that put numbers in links an
+`ORDERS_NUMBER_PREFIX` that needs none, such as `ORD-`.
+
 ## Record a payment
 
 ```rust,no_run
+# #[cfg(feature = "organization")]
+# mod example {
 # use laravel_orders::prelude::*;
-# async fn example(number: &str, intent_id: &str, amount_received: i64) -> laravel::Result<()> {
-// In your gateway's webhook, once its signature checks out, with what the gateway's event says
-let mut order = Order::find_by_number(number).await?;
-let taken = Money::of_minor(amount_received, "USD")?;
-let payment = order.mark_paid(Payment::new("stripe", intent_id, taken)).await?;
+use laravel_organization::Organization;
+
+# async fn example(shop: i64, number: &str, intent_id: &str, amount_received: i64) -> laravel::Result<()> {
+// In your gateway's webhook, once its signature checks out, with what the gateway's event says.
+// A webhook has no shop current: find the order in the shop the payment's metadata names.
+let shop = Organization::find_or_fail(shop).await?;
+let payment = shop
+    .execute(async || {
+        let mut order = Order::find_by_number(number).await?;
+        let taken = Money::of_minor(amount_received, "USD")?;
+        order.mark_paid(Payment::new("stripe", intent_id, taken)).await
+    })
+    .await?;
 if !payment.applied {
     // It came late: refund it through Stripe
 }
 # Ok(()) }
+# }
 ```
+
+Without the `organization` feature there are no shops: call `Order::find_by_number(number)` as
+it is. With it, a lookup outside any shop is refused with `NoShop`, which says to run it in
+`shop.execute(..)`, so put the shop's id in the payment's metadata when the payment begins.
 
 - The package records payments; your app takes them, its own way. The amount must be the total:
   `AmountMismatch` otherwise.
@@ -276,6 +346,8 @@ order.refund("re_9Q7z").all().await?;                               // all that'
 - Stock goes back only with `.restock()`: without it the goods may not have come back. It puts
   back at most what the order took: an order paid after its stock hold ran out, or that held none,
   puts nothing back, and each line's `restocked_quantity` says what went.
+- A refund by `.amount(..)` can't `.restock()`, as no lines come back: it's refused with
+  `Invalid`. Refund by `.line(..)` or `.all()` to restock.
 - Partly refunded, then refunded, with `refunded_at`; `OrderRefunded` goes out.
 
 ## Cancel
@@ -309,7 +381,8 @@ use laravel_orders::{Inbox, OrderPlaced};
 #[listener(queued)]
 async fn thank(placed: Event<OrderPlaced>) -> laravel::Result<()> {
     Inbox::once("thank-you-email", &placed.id, async || {
-        // Email the customer about placed.number...
+        let order = placed.order().await?;     // in its own shop, with its lines
+        // Email order.email about order.number...
         Ok(())
     })
     .await?;
@@ -322,6 +395,8 @@ async fn thank(placed: Event<OrderPlaced>) -> laravel::Result<()> {
 - Events are `OrderPlaced`, `OrderPaid`, `OrderFulfilled`, `OrderRefunded`, `OrderCancelled`,
   `LatePaymentReceived` and `HoldsLapsed`, each with the order's id, organization and number. They're published
   from the outbox by a one-second tick that `serve` runs on every server.
+- `event.order().await` reads the event's order, with its lines, in its own shop, as a listener
+  or a queued job has none current. Change it in `shop.execute(..)`.
 - Delivery is **at least once**: a listener that mustn't run twice wraps its work in
   `Inbox::once(consumer, event.id, ..)`, as above.
 
@@ -351,7 +426,7 @@ match Order::place(order).await {
 {"message": "That's more than can be refunded on this order.", "error": "refund_too_large", "refundable": {"amount": 1900, "currency": "USD"}}
 ```
 
-The [reference](docs/api.md#errors) has every error, and what to do about it.
+The [reference](docs/api.md#errors) has every error, its `error` code, and what to do about it.
 
 ## Test your app
 
@@ -371,10 +446,28 @@ order
 The assertions read the order as it is in memory, after the call that changed it, and panic with
 what they found: its number, statuses, total and lines.
 
+`app.travel(..)` moves the app's clock, but `expires_at` is the database's, so travelling expires
+nothing. With the `testing` feature, in `[dev-dependencies]` only, `order.expire_now()` runs the
+order's time to pay out, and the next `orders:expire` expires it:
+
+```rust,no_run
+# #[cfg(feature = "testing")]
+# mod example {
+# use laravel::testing::prelude::*;
+# use laravel_orders::prelude::*;
+# async fn example(app: &laravel::Application, order: Order) -> laravel::Result<()> {
+order.expire_now().await?;
+app.command("orders:expire").await.assert_successful();
+Order::find_by_number(&order.number).await?.assert_cancelled();
+# Ok(()) }
+# }
+```
+
 ## Organizations
 
 With the `organization` feature, each laravel-organization organization, a shop, has orders of
-its own, numbered from its own `#1001`, and an order id from another shop reaches nothing.
+its own, and an order id from another shop reaches nothing. Each shop counts from
+`ORDERS_NUMBER_START` on its own counter, so each has its own `#1001`.
 
 ```rust,no_run
 # #[cfg(feature = "organization")]

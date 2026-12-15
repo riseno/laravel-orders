@@ -5,6 +5,7 @@ use laravel::model::{HasMany, Relation, model, update};
 use laravel::time::Timestamp;
 use laravel_currency::{Currency, Money};
 
+use crate::error::not_found;
 use crate::integrations::organization::current_organization;
 use crate::{
     Address, Error, FulfilmentStatus, OrderHistory, OrderLine, PaymentStatus, ShippingMethod,
@@ -194,7 +195,8 @@ impl Order {
     /// Runs `work`, given the order as it is now, in one transaction whose first statement
     /// locks the order's row, so changes to one order take turns on every server and each sees
     /// the last one's work. The order is read again after, with its lines, so it's what's saved.
-    /// Another organization's order locks no row: [`Error::NotFound`].
+    /// Another organization's order locks no row: [`Error::NotFound`], or [`Error::NoShop`] when
+    /// no shop is current.
     pub(crate) async fn change<T, F, W>(&mut self, work: W) -> laravel::Result<T>
     where
         T: Send,
@@ -209,7 +211,7 @@ impl Order {
             })
             .await?;
             if !found(locked, Self::query().filter(row.clone())).await? {
-                return Err(Error::NotFound.into());
+                return Err(not_found().into());
             }
             let value = work(Self::read(row.clone()).await?).await?;
             Ok((Self::read(row).await?, value))
@@ -219,13 +221,14 @@ impl Order {
         Ok(value)
     }
 
-    /// The order `row` finds, with its lines: [`Error::NotFound`] when it finds none.
+    /// The order `row` finds, with its lines: [`Error::NotFound`] when it finds none, or
+    /// [`Error::NoShop`] when no shop is current.
     pub(crate) async fn read(row: db::Condition) -> laravel::Result<Self> {
         let mut order = Self::query()
             .filter(row)
             .first()
             .await?
-            .ok_or(Error::NotFound)?;
+            .ok_or_else(not_found)?;
         order.load_lines().await?;
         Ok(order)
     }
@@ -298,7 +301,7 @@ mod tests {
                 let mut order = placed().await;
                 order.id += 1;
                 let missing = order.change(async |_| Ok(())).await.unwrap_err();
-                assert_eq!(error(&missing), Error::NotFound);
+                assert_eq!(error(&missing), not_found());
             })
             .await;
     }

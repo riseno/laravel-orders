@@ -95,6 +95,8 @@ impl PendingPlace {
         let numbers = Numbers::resolve().await?;
         #[cfg(feature = "cart")]
         crate::integrations::cart::check(&order)?;
+        #[cfg(feature = "cart")]
+        let order = crate::integrations::cart::with_email(order).await;
         // Before the totals, which are the confirmed price's. In the cart's checkout, so an
         // option that's gone or repriced rolls it back.
         #[cfg(all(feature = "cart", feature = "shipping"))]

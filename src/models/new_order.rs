@@ -13,6 +13,11 @@ const LONGEST_TEXT: usize = 255;
 /// The longest customer id, buyable kind and buyable id, as laravel-cart's.
 const LONGEST_ID: usize = 64;
 
+/// Whether `email` is one an order takes: with an `@`, of [`LONGEST_TEXT`] characters at most.
+pub(crate) fn is_email(email: &str) -> bool {
+    email.contains('@') && email.chars().count() <= LONGEST_TEXT
+}
+
 /// What an order is placed from: its customer, lines, shipping and addresses. Build one from the
 /// app's own lines, or, with the `cart` feature, give [`Order::place`](crate::Order::place)
 /// laravel-cart's `Checkout`, which becomes one.
@@ -152,7 +157,7 @@ impl NewOrder {
             ));
         }
         if let Some(email) = &self.email
-            && (!email.contains('@') || email.chars().count() > LONGEST_TEXT)
+            && !is_email(email)
         {
             return Err(Error::invalid(
                 "That email address isn't valid.",

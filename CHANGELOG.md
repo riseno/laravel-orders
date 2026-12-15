@@ -39,6 +39,25 @@ state machine under the order's row lock, safe on any number of servers.
   `assert_history`. `tests/distributed.rs` runs three servers on thirty orders at once, and
   `tests/shop.rs` a shop with every sibling, on SQLite, PostgreSQL and MySQL.
 
+From running a shop on it:
+
+- `Invalid`'s JSON `error` code is `invalid`, as the siblings name theirs, not `invalid_argument`.
+  The check is still `is_invalid_argument`.
+- `NoShop`: with `organization`, a lookup by id or number outside any shop says no shop is
+  current and to run it in `shop.execute(..)`, in place of a bare `NotFound`. Its code and 404
+  are `NotFound`'s, and `is_order_not_found` covers both.
+- An order placed from a checkout takes its email from the cart's user's `users.email`;
+  `.email(..)` wins.
+- `Order::for_cart(&cart)` (`cart`): the order a cart's checkout placed, to answer a repeated
+  checkout laravel-cart refused as `Closed`.
+- `event.order().await` on every event reads its order, with its lines, in its own shop.
+- `order.expire_now()`, in the new `testing` feature for `[dev-dependencies]`: runs an order's time
+  to pay out, as `app.travel(..)` doesn't move the database's clock.
+- `orders:expire` logs an order that fails to expire, with its id and the error, and expires the
+  rest, then exits non-zero.
+- Docs: the providers in order, a format per shop through `.numbers(..)`, encoding `#` in URLs, a
+  refund by amount can't restock, the webhook in `shop.execute(..)`, and each error's code.
+
 Not in this version: tax, returns, exchanges, invoices, order editing, shipments with tracking,
 cash on delivery, and payment through a gateway; [the reference](docs/api.md#not-in-pass-1) says
 where each would go.

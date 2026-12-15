@@ -9,6 +9,9 @@ use laravel::queue::Queueable;
 use laravel_currency::Money;
 use serde::{Deserialize, Serialize};
 
+use crate::integrations::organization::in_organization;
+use crate::{Error, Order};
+
 pub(crate) mod outbox;
 
 pub use outbox::{Inbox, Outbox};
@@ -39,6 +42,20 @@ macro_rules! events {
                 $($(#[$field_meta])* pub $field: $ty,)*
             }
 
+            impl $name {
+                /// The order, with its lines, read in its own organization, as a listener and
+                /// a queued job have none current. Change it in
+                /// `Organization::execute(..)` too.
+                ///
+                /// # Errors
+                ///
+                /// One that [`is_order_not_found`](crate::OrderError::is_order_not_found) when
+                /// the order or its organization is gone.
+                pub async fn order(&self) -> laravel::Result<Order> {
+                    order(self.order_id, self.organization_id).await
+                }
+            }
+
             impl OrderEvent for $name {
                 const NAME: &'static str = stringify!($name);
 
@@ -56,6 +73,14 @@ macro_rules! events {
             }
         }
     };
+}
+
+/// Order `id` of organization `organization_id`, with its lines, read in that organization.
+async fn order(id: i64, organization_id: i64) -> laravel::Result<Order> {
+    let row = Order::id.eq(id) & Order::organization_id.eq(organization_id);
+    in_organization(organization_id, || Order::read(row))
+        .await?
+        .ok_or_else(|| Error::NotFound.into())
 }
 
 events! {

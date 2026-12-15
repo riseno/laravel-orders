@@ -19,6 +19,39 @@ pub(crate) const fn current_organization() -> i64 {
     0
 }
 
+/// Runs `work` with organization `id` current, as a command, a listener or a job has none:
+/// `None` when the organization is gone. Organization `0` is the orders placed outside one.
+#[cfg(feature = "organization")]
+pub(crate) async fn in_organization<T, F>(
+    id: i64,
+    work: impl FnOnce() -> F,
+) -> laravel::Result<Option<T>>
+where
+    F: std::future::IntoFuture<Output = laravel::Result<T>>,
+{
+    use laravel_organization::{Organization, central};
+
+    if id == 0 {
+        return work().await.map(Some);
+    }
+    match central(|| Organization::find(id)).await? {
+        Some(organization) => organization.execute(work).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Runs `work`: without the `organization` feature there's one set of orders.
+#[cfg(not(feature = "organization"))]
+pub(crate) async fn in_organization<T, F>(
+    _: i64,
+    work: impl FnOnce() -> F,
+) -> laravel::Result<Option<T>>
+where
+    F: std::future::IntoFuture<Output = laravel::Result<T>>,
+{
+    work().await.map(Some)
+}
+
 // With the feature, `#[belongs_to_organization]` makes the tables known to laravel-organization's
 // guard, and its hooks, called last as it asks, check each write.
 macro_rules! hooks {

@@ -344,6 +344,64 @@ async fn expiry_reads_past_orders_in_batches_until_none_are_left() {
     assert_eq!(expire(cluster.apps[0].clone()).await, 0);
 }
 
+#[tokio::test]
+async fn an_order_that_fails_to_expire_is_logged_and_the_rest_expire() {
+    let cluster = cluster(1).await;
+    let (broken, fine) = cluster
+        .on(0, async || {
+            let (broken, fine) = (placed().await, placed().await);
+            past(&broken).await;
+            past(&fine).await;
+            // An address no Order reads, so expiring it fails after its update.
+            db::table("orders")
+                .filter(col("id").eq(broken.id))
+                .update(values! { shipping_address: db::Json(serde_json::json!({})) })
+                .await
+                .unwrap();
+            (broken, fine)
+        })
+        .await;
+    let run = cluster.apps[0].command("orders:expire").await;
+    run.assert_failed();
+    let output = run.error_output();
+    assert!(output.contains("Expired 1 order."), "{output}");
+    assert!(output.contains("1 order couldn't expire"), "{output}");
+    cluster
+        .on(0, async || {
+            assert!(reread(&fine).await.is_expired());
+            let unexpired = db::table("orders")
+                .filter(col("id").eq(broken.id) & col("expired_at").is_null())
+                .value::<i64>("id")
+                .await
+                .unwrap();
+            assert_eq!(unexpired, Some(broken.id), "its update rolled back");
+        })
+        .await;
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn an_order_expired_now_expires_on_the_next_run() {
+    let cluster = cluster(1).await;
+    let (due, waiting, paid) = cluster
+        .on(0, async || {
+            let (due, waiting, mut paid) = (placed().await, placed().await, placed().await);
+            paid.mark_paid(stripe(&paid)).await.unwrap();
+            due.expire_now().await.unwrap();
+            paid.expire_now().await.unwrap();
+            (due, waiting, paid)
+        })
+        .await;
+    assert_eq!(expire(cluster.apps[0].clone()).await, 1);
+    cluster
+        .on(0, async || {
+            assert!(reread(&due).await.is_expired());
+            assert!(!reread(&waiting).await.is_cancelled());
+            assert_eq!(reread(&paid).await.expires_at, None, "a paid order is left");
+        })
+        .await;
+}
+
 #[cfg(feature = "organization")]
 mod shops {
     use laravel::auth::{Authenticatable, RememberToken};

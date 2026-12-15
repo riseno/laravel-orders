@@ -15,7 +15,7 @@ publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.
-features = ["cart", "inventory", "discount", "shipping", "organization", "laravel/database-sqlite"]
+features = ["cart", "inventory", "discount", "shipping", "organization", "testing", "laravel/database-sqlite"]
 
 [features]
 default = []
@@ -35,6 +35,8 @@ organization = [
     "laravel-discount?/organization",
     "laravel-shipping-calculator?/organization",
 ]
+# For an app's tests, in `[dev-dependencies]` only: `order.expire_now()`.
+testing = []
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }

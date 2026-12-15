@@ -1,10 +1,12 @@
 //! laravel-cart's checkout as an order: its lines and customer, and, in placing's transaction,
 //! the cart's stock holds and discount codes taken over by the order.
 
+use laravel::db::{self, col};
 use laravel_cart::Checkout;
 
 #[cfg(any(feature = "inventory", feature = "discount"))]
 use crate::Order;
+use crate::models::is_email;
 use crate::{Error, NewLine, NewOrder};
 
 impl From<Checkout> for NewOrder {
@@ -94,6 +96,36 @@ pub(crate) fn check(order: &NewOrder) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// `order`, given no email, with its checkout's customer's: the `email` of the cart's user in
+/// the app's `users` table, as Laravel's are, when it's an address. Read in a savepoint, so an
+/// app whose users are elsewhere checks out with no email, or gives one with `.email(..)`.
+pub(crate) async fn with_email(mut order: NewOrder) -> NewOrder {
+    let user = order
+        .checkout
+        .as_ref()
+        .and_then(|checkout| checkout.cart.user_id.clone());
+    if let (None, Some(user)) = (&order.email, user) {
+        let email = db::transaction(async move |_| {
+            // Laravel's ids are numbers; another app's may be text.
+            let user = match user.parse::<i64>() {
+                Ok(id) => col("id").eq(id),
+                Err(_) => col("id").eq(user),
+            };
+            db::table("users")
+                .filter(user)
+                .value::<Option<String>>("email")
+                .await
+        })
+        .await;
+        order.email = email
+            .ok()
+            .flatten()
+            .flatten()
+            .filter(|email| is_email(email));
+    }
+    order
 }
 
 /// Hands `checkout`'s holds and codes over to `order`, in placing's transaction, for `seconds`,

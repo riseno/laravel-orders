@@ -40,8 +40,10 @@ OrdersServiceProvider::new()                     // migrations, the error render
     .numbers(|n: &Numbering| -> String)          // a number format of your own
 ```
 
-- With a feature, register its package's provider before the orders': laravel-cart's,
-  laravel-inventory's, laravel-discount's, laravel-shipping-calculator's or laravel-organization's.
+- With a feature, register its package's provider before the orders', in this order:
+  laravel-organization's, laravel-inventory's, laravel-discount's, laravel-shipping-calculator's,
+  laravel-cart's, then the orders'.
+- The `testing` feature, in `[dev-dependencies]` only, adds `order.expire_now()`.
 - Each sibling an app names is a direct dependency, at the orders' version, so there's one of each:
 
   | Crate | Line | For |
@@ -85,7 +87,7 @@ Order::place(impl Into<NewOrder>) -> PendingPlace   // awaited: laravel::Result<
 
 NewOrder::new()
     .customer(id: impl Display)                  // your user's id; none for a guest
-    .email(email)
+    .email(email)                                // from a checkout, wins over the user's
     .line(NewLine)                               // 1 to 250, all in one currency
     .shipping(ShippingMethod)                    // its price is the order's shipping
     .ship_to(Address)  .bill_to(Address)
@@ -115,6 +117,12 @@ Address::new(country) .name(..) .company(..) .line1(..) .line2(..) .city(..) .re
   `pricing.lines` gives it (the largest remainder, the earlier line on a tie), so the order comes
   to the checkout's total. `cart_id` is kept, and `(organization_id, cart_id)` is unique, so a
   cart becomes one order on any number of servers; a second from one checkout is `Invalid`.
+- **Its email** is the `email` of the `users` row with the cart's `user_id`, as Laravel's table
+  has it; `.email(..)` wins. With the users elsewhere, or an email that isn't an address, the
+  order has none.
+- **A repeated checkout**, from a double click or a retry, is refused by laravel-cart, by timing:
+  `Closed` when it read the cart before the first committed, so `Order::for_cart(&cart)` finds the
+  order to answer with, or `Empty` after, as the customer's cart is then a new, empty one.
 - In the same transaction the order confirms its option first (`shipping`,
   `Shipping::confirm(&shipment, &option)`, kept as the `ShippingMethod`; one that's repriced or
   gone is laravel-shipping-calculator's error), then takes the cart's holds (`inventory`,
@@ -204,18 +212,27 @@ bought:
   number back.
 - A number of your own must be 1 to 64 characters and no other order's in the shop: placing is
   `Config` otherwise, and places nothing.
+- The format is the app's, with no setting per shop. With `organization`, the shop is current in
+  `.numbers(..)`, so `Organization::current()` lets a format of your own differ by shop.
+- A `#` in a URL starts its fragment: encode the number, `/orders/%231001`, or give shops that
+  link numbers an `ORDERS_NUMBER_PREFIX` that needs none, such as `ORD-`.
 
 ## Finding
 
 ```rust,ignore
 Order::find_for(customer: impl Display, id: i64) -> Order   // the customer's in this shop, else Err(NotFound)
 Order::find_by_number(number: &str) -> Order                // the shop's, for its staff and webhooks, else Err(NotFound)
+Order::for_cart(&cart) -> Option<Order>                     // `cart`: the shop's order from the cart's checkout
 OrderPolicy                                                 // view: the customer's own; else not found
 ```
 
 Every query of the package's compares `organization_id`, and the customer's finder and policy
 compare `customer_id`, so an id from a request reaches only that customer's order in that shop.
 Another customer's order is "not found", not "forbidden", so ids can't be probed.
+
+With `organization`, a lookup that finds nothing with no shop current is `NoShop`, which says to
+run it in `shop.execute(..)`: a webhook or a job has no shop of its own, so take it from the
+gateway's metadata or the job's.
 
 ## Payments
 
@@ -296,7 +313,8 @@ order.refund(reference) -> PendingRefund
 - **Restock** (the owner's decision 2): only with `.restock()`, through laravel-inventory, keyed
   by the refund line so it happens once, and never more than the order's sold holds took: an order
   paid after its hold ran out, or that held none, puts nothing back. Without it nothing goes back:
-  the goods may not have come back.
+  the goods may not have come back. A refund by `.amount(..)` has no lines to put back, so
+  `.restock()` with it is `Invalid`.
 - `PartlyRefunded`, then `Refunded` with `refunded_at`. `OrderRefunded { refund_id, amount,
   restocked }` goes out.
 
@@ -318,7 +336,9 @@ order.cancel() -> PendingCancel
 - **Expiry** (the owner's decision 3): `orders:expire` cancels each unpaid order past
   `expires_at` with a conditional update, so on any number of servers each expires once. It sets
   `expired_at` and `cancelled_at`, releases the holds and codes, writes an `Expired` history row,
-  and sends `OrderCancelled { expired: true }`.
+  and sends `OrderCancelled { expired: true }`. An order that fails to expire, on a sibling's
+  error or a deadlock past the tries, is logged at `error` with its id and the error, and the rest
+  expire; the command then exits non-zero, and the next run tries it again.
 
 ## Events
 
@@ -338,6 +358,7 @@ deduplicate on `id` with `Inbox::once`. Each has `id` (a ULID, the same on every
 | `HoldsLapsed` | `variants: Vec<(i64, i64)>` (variant, quantity), `codes: Vec<String>` | `mark_paid` after a hold or code reservation ran out |
 
 ```rust,ignore
+event.order().await -> Order                     // the event's order, with its lines, in its own shop
 Outbox::publish().await -> u64                   // the tick's work: publish what's waiting
 Outbox::pending().await -> u64                   // how many are waiting
 Inbox::once(consumer, event_id, async || ..).await -> bool   // run it once per consumer; whether it ran
@@ -357,10 +378,12 @@ With `organization`, `Order`, `OrderLine`, `OrderHistory`, `OrderPayment`, `Orde
 - Each row belongs to the organization current when it was written, 0 outside any, as without the
   feature, so turning it on needs no migration.
 - The package's calls find the current organization's orders alone; an order id of another shop
-  reaches nothing. Numbers count per shop, each from its own `ORDERS_NUMBER_START`.
+  reaches nothing. Each shop counts from `ORDERS_NUMBER_START` on its own counter.
 - An app's own read goes through the scope: `Order::scoped()`, with
   `laravel_organization::BelongsToTenant` in scope.
-- A job or command names its shop: `shop.execute(|| Order::place(order))`.
+- A job, command or webhook names its shop: `shop.execute(|| Order::place(order))`, or
+  `Organization::find_or_fail(id).await?.execute(async || ..)` with the id from the gateway's
+  metadata. A lookup outside any shop is `NoShop`. An event's `order()` reads it in its own shop.
 
 ## Testing your app
 
@@ -371,9 +394,13 @@ With `organization`, `Order`, `OrderLine`, `OrderHistory`, `OrderPayment`, `Orde
 | `order.assert_cancelled()` | cancelled, or expired |
 | `order.assert_total(Money)` | the total |
 | `order.assert_history(&[OrderAction]).await` | the actions so far, oldest first |
+| `order.expire_now().await` | `testing`: its time to pay runs out now, so the next `orders:expire` expires it |
 
 The assertions chain and read the order in memory, but `assert_history`, which reads the table.
 One that fails says what the order has: its number, statuses, total and lines.
+
+`app.travel(..)` moves the app's clock, but `expires_at` is the database's, so travelling expires
+nothing: use `order.expire_now()`, with the `testing` feature in `[dev-dependencies]` only.
 
 ## Errors
 
@@ -381,18 +408,19 @@ One that fails says what the order has: its number, statuses, total and lines.
 developer and says what to do; `message()` is for the customer; `code()` is the JSON `error`.
 `Error::from_laravel(&error)` gets it back, for its fields.
 
-| Error | Check | Status | Customer message | What to do |
-| --- | --- | --- | --- | --- |
-| `NotFound` | `is_order_not_found` | 404 | We can't find that order. | Find a customer's order with `Order::find_for(customer, id)` |
-| `LineNotFound { line }` | `is_order_line_not_found` | 404 | That item isn't in this order. | Read the line ids from `order.lines` |
-| `Cancelled` | `is_cancelled` | 409 | This order has been cancelled. | Place a new order, or check `order.is_cancelled()` first |
-| `NotPaid` | `is_not_paid` | 409 | This order hasn't been paid for yet. | Record its payment with `order.mark_paid(..)` first |
-| `NotCancellable` | `is_not_cancellable` | 409 | This order has already started shipping, so it can't be cancelled. | Refund the lines with `order.refund(reference).line(line, n)` |
-| `AmountMismatch { expected, given }` | `is_amount_mismatch` | 422 | The payment doesn't match the order's total. | Refund it through your gateway; pass what the gateway took, never `order.total` |
-| `RefundTooLarge { refundable }` | `is_refund_too_large` | 422 | That's more than can be refunded on this order. | Refund `order.refundable()` at most |
-| `Invalid { reason, message }` | `is_invalid_argument` | 422 | the reason, such as "An order needs at least one item." | Give the argument the message names |
-| `Config { setting, message }` | `is_orders_misconfigured` | 500 | Orders aren't set up yet. | Fix the provider or the setting it names |
-| `Money(laravel_currency::Error)` | `is_money_rejected` | 422 | laravel-currency's | Give every line the order's currency |
+| Error | Check | `error` | Status | Customer message | What to do |
+| --- | --- | --- | --- | --- | --- |
+| `NotFound` | `is_order_not_found` | `order_not_found` | 404 | We can't find that order. | Find a customer's order with `Order::find_for(customer, id)` |
+| `NoShop` | `is_order_not_found` | `order_not_found` | 404 | We can't find that order. | Run the lookup in `shop.execute(..)`, with the shop from the gateway's metadata |
+| `LineNotFound { line }` | `is_order_line_not_found` | `order_line_not_found` | 404 | That item isn't in this order. | Read the line ids from `order.lines` |
+| `Cancelled` | `is_cancelled` | `cancelled` | 409 | This order has been cancelled. | Place a new order, or check `order.is_cancelled()` first |
+| `NotPaid` | `is_not_paid` | `not_paid` | 409 | This order hasn't been paid for yet. | Record its payment with `order.mark_paid(..)` first |
+| `NotCancellable` | `is_not_cancellable` | `not_cancellable` | 409 | This order has already started shipping, so it can't be cancelled. | Refund the lines with `order.refund(reference).line(line, n)` |
+| `AmountMismatch { expected, given }` | `is_amount_mismatch` | `amount_mismatch` | 422 | The payment doesn't match the order's total. | Refund it through your gateway; pass what the gateway took, never `order.total` |
+| `RefundTooLarge { refundable }` | `is_refund_too_large` | `refund_too_large` | 422 | That's more than can be refunded on this order. | Refund `order.refundable()` at most |
+| `Invalid { reason, message }` | `is_invalid_argument` | `invalid` | 422 | the reason, such as "An order needs at least one item." | Give the argument the message names |
+| `Config { setting, message }` | `is_orders_misconfigured` | `orders_misconfigured` | 500 | Orders aren't set up yet. | Fix the provider or the setting it names |
+| `Money(laravel_currency::Error)` | `is_money_rejected` | `money_rejected` | 422 | laravel-currency's | Give every line the order's currency |
 
 - The checks are `OrderError`'s, in the prelude. None shares a name with laravel-cart's,
   laravel-inventory's, laravel-discount's or laravel-shipping-calculator's, so they can all be in
@@ -470,6 +498,7 @@ Each is left out on purpose; here's where it would go.
 | A number of your own | 1 to 64 characters, the shop's alone | `Config` |
 | A payment's gateway, reference | 1 to 64, 1 to 191 characters | `Invalid`: "That payment can't be recorded." |
 | A payment's reference | one order's, per gateway in the shop | `Invalid`: "That payment is for another order." |
+| A refund by amount | no `.restock()` | `Invalid`: "Only refunded items can go back to stock." |
 | A refund's reference | 1 to 191 characters | `Invalid`: "A refund needs its reference from the payment gateway." |
 | A refund's or a cancel's reason | up to 255 characters | `Invalid`: "A reason can have up to 255 characters." |
 | Tries of a transaction | 5 | the database's error |

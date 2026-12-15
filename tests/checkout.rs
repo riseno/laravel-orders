@@ -116,6 +116,57 @@ async fn an_order_from_a_checkout_has_the_carts_lines_totals_and_customer() {
 }
 
 #[tokio::test]
+async fn an_order_from_a_checkout_takes_the_users_email_unless_its_given_one() {
+    let cluster = shop(1).await;
+    let shirt = Item::new("emailed-shirt", "Shirt", usd("19.00"));
+    cluster
+        .on(0, async || {
+            let order_for = async |user: i64, email: Option<&str>| {
+                let mut cart = Cart::for_user(user).await.unwrap();
+                cart.add(&shirt, 1).await.unwrap();
+                cart.checkout(async |checkout: Checkout| {
+                    let order = NewOrder::from(checkout);
+                    Order::place(match email {
+                        Some(email) => order.email(email),
+                        None => order,
+                    })
+                    .await
+                })
+                .await
+                .unwrap()
+            };
+            // No users table: no email, and the checkout goes on.
+            assert_eq!(order_for(42, None).await.email, None);
+
+            laravel::db::default_connection()
+                .unwrap()
+                .schema()
+                .create("users", |table| {
+                    table.id();
+                    table.string("email");
+                })
+                .await
+                .unwrap();
+            laravel::db::table("users")
+                .insert(laravel::db::values! { id: 7, email: "grace@example.com" })
+                .await
+                .unwrap();
+            assert_eq!(
+                order_for(7, None).await.email.as_deref(),
+                Some("grace@example.com")
+            );
+            let given = order_for(7, Some("ada@example.com")).await;
+            assert_eq!(
+                given.email.as_deref(),
+                Some("ada@example.com"),
+                "the order's wins"
+            );
+            assert_eq!(order_for(8, None).await.email, None, "no user 8");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn an_error_after_placing_rolls_back_the_order_and_leaves_the_cart_open() {
     let cluster = shop(1).await;
     let shirt = Item::new("declined-shirt", "Shirt", usd("19.00"));
@@ -161,8 +212,9 @@ async fn two_servers_checking_out_one_cart_place_one_order() {
             Box::pin(async move { check_out(&mut cart).await })
         })
         .await;
-    let (placed, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+    let (mut placed, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
     assert_eq!(placed.len(), 1, "one order");
+    let placed = placed.pop().unwrap().unwrap();
     for refused in refused {
         let refused = refused.unwrap_err();
         assert!(refused.is_closed(), "{refused}");
@@ -170,6 +222,11 @@ async fn two_servers_checking_out_one_cart_place_one_order() {
     cluster
         .on(1, async || {
             assert_eq!(orders().await, 1);
+            // What a refused request answers with.
+            let found = Order::for_cart(&cart).await.unwrap().unwrap();
+            assert_eq!((found.id, found.lines.len()), (placed.id, 1));
+            let next = Cart::for_user(42).await.unwrap();
+            assert!(Order::for_cart(&next).await.unwrap().is_none(), "it's open");
         })
         .await;
 }

@@ -6,9 +6,12 @@ use laravel::container::Registrar;
 use laravel::db::{self, col, values};
 
 use crate::events::outbox;
-use crate::integrations::{self, organization::current_organization};
+use crate::integrations::{
+    self,
+    organization::{current_organization, in_organization},
+};
 use crate::models::{ATTEMPTS, clock};
-use crate::{Order, OrderAction, OrderCancelled, OrderHistory, PaymentStatus};
+use crate::{Order, OrderAction, OrderCancelled, OrderHistory};
 
 /// How many orders one query reads to expire.
 const BATCH: u64 = 500;
@@ -22,65 +25,63 @@ pub(crate) struct Expire;
 #[laravel::console::command]
 impl Expire {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
-        let expired = expire().await?;
-        console.success(format!(
-            "Expired {expired} order{}.",
-            if expired == 1 { "" } else { "s" }
-        ));
+        let (expired, failed) = expire().await?;
+        console.success(format!("Expired {expired} order{}.", plural(expired)));
+        if failed > 0 {
+            return Err(laravel::Error::msg(format!(
+                "{failed} order{} couldn't expire: the log names each and why, and the next run tries again",
+                plural(failed)
+            )));
+        }
         Ok(())
     }
 }
 
+fn plural(count: u64) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
 /// Expires the unpaid orders of every organization past `expires_at` by the database's clock,
 /// oldest first, each with a conditional update, so two servers expire it once and an order paid
-/// meanwhile is kept.
-async fn expire() -> laravel::Result<u64> {
-    let mut expired = 0;
+/// meanwhile is kept: how many expired, and how many failed to. An order that fails, on a
+/// sibling's error or a deadlock past the retries, is logged with its id and the error, and the
+/// run goes on to the next.
+async fn expire() -> laravel::Result<(u64, u64)> {
+    let (mut expired, mut failed) = (0, 0);
     let mut after = 0;
     loop {
-        let past = Order::query()
+        // Only the ids, so an order that can't be read fails alone.
+        let past = db::table("orders")
+            .select(["id", "organization_id"])
             .filter(
-                Order::id.gt(after)
-                    & Order::payment_status.eq(PaymentStatus::Pending)
-                    & Order::cancelled_at.is_null()
+                col("id").gt(after)
+                    & col("payment_status").eq("pending")
+                    & col("cancelled_at").is_null()
                     & col("expires_at").le(clock::now()?),
             )
-            .order_by(Order::id.asc())
+            .order_by(col("id").asc())
             .limit(BATCH)
-            .get();
+            .get::<(i64, i64)>();
         #[cfg(feature = "organization")]
         let past = laravel_organization::without_organization_scope(past).await?;
         #[cfg(not(feature = "organization"))]
         let past = past.await?;
-        for order in &past {
-            expired += u64::from(expire_in_its_organization(order).await?);
+        for &(id, organization_id) in &past {
+            // In its organization, so its rows and the siblings' holds and reservations are
+            // that organization's. An organization that's gone expires nothing.
+            match in_organization(organization_id, || expire_one(id)).await {
+                Ok(done) => expired += u64::from(done.unwrap_or(false)),
+                Err(error) => {
+                    failed += 1;
+                    tracing::error!(order = id, %error, "orders:expire couldn't expire the order");
+                }
+            }
         }
         match past.last() {
-            Some(last) if past.len() as u64 == BATCH => after = last.id,
-            _ => return Ok(expired),
+            Some(&(last, _)) if past.len() as u64 == BATCH => after = last,
+            _ => return Ok((expired, failed)),
         }
     }
-}
-
-/// Expires `order` with its organization current, so its rows and the siblings' holds and
-/// reservations are that organization's. An organization that's gone expires nothing.
-#[cfg(feature = "organization")]
-async fn expire_in_its_organization(order: &Order) -> laravel::Result<bool> {
-    use laravel_organization::{Organization, central};
-
-    if order.organization_id == 0 {
-        return expire_one(order.id).await;
-    }
-    let id = order.organization_id;
-    match central(|| Organization::find(id)).await? {
-        Some(organization) => organization.execute(|| expire_one(order.id)).await,
-        None => Ok(false),
-    }
-}
-
-#[cfg(not(feature = "organization"))]
-async fn expire_in_its_organization(order: &Order) -> laravel::Result<bool> {
-    expire_one(order.id).await
 }
 
 /// Expires order `id` in one transaction, if it's still unpaid and past `expires_at`: whether it

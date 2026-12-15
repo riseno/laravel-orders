@@ -3,11 +3,11 @@
 
 mod common;
 
-use common::{cluster, error, usd};
+use common::{cluster, usd};
 use laravel::auth::{Authenticatable, Authorizable};
 use laravel::hash::PasswordHash;
-use laravel_orders::OrderPolicy;
 use laravel_orders::prelude::*;
+use laravel_orders::{OrderPlaced, OrderPolicy};
 
 /// A signed-in customer, as an app's user model would be.
 #[derive(Clone)]
@@ -76,13 +76,29 @@ async fn an_order_is_found_by_its_number() {
             assert_eq!((found.id, found.lines.len()), (second.id, 2));
             assert_eq!(Order::find_by_number("#1001").await.unwrap().id, first.id);
             let missing = Order::find_by_number("#1003").await.unwrap_err();
-            assert!(matches!(error(&missing), Error::NotFound), "{missing}");
+            assert!(missing.is_order_not_found(), "{missing}");
+            assert_eq!(missing.status().as_u16(), 404);
             assert!(
                 Order::find_by_number("1001")
                     .await
                     .unwrap_err()
                     .is_order_not_found()
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_events_order_is_read_with_its_lines() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let placed = place(42).await;
+            let mut event = common::events::<OrderPlaced>().await.remove(0);
+            let order = event.order().await.unwrap();
+            assert_eq!((order.id, order.lines.len()), (placed.id, 2));
+            event.order_id = 0;
+            assert!(event.order().await.unwrap_err().is_order_not_found());
         })
         .await;
 }
@@ -139,20 +155,25 @@ mod organizations {
 
     impl HasOrganizations for User {}
 
-    #[tokio::test]
-    async fn another_shops_order_is_not_found() {
-        let (bow, leith) = (
-            common::organization(1, "Bow"),
-            common::organization(2, "Leith"),
-        );
-        let cluster = common::cluster_of(1, |app| {
+    /// A server with laravel-organization's provider before the orders'.
+    async fn shops() -> common::Cluster {
+        common::cluster_of(1, |app| {
             app.with_env("ORGANIZATION_PROJECTS", "false")
                 .with_providers(|providers| {
                     providers.add(OrganizationServiceProvider::<User>::new());
                     providers.add(OrdersServiceProvider::new());
                 })
         })
-        .await;
+        .await
+    }
+
+    #[tokio::test]
+    async fn another_shops_order_is_not_found() {
+        let (bow, leith) = (
+            common::organization(1, "Bow"),
+            common::organization(2, "Leith"),
+        );
+        let cluster = shops().await;
         cluster
             .on(0, async || {
                 let bows = bow.execute(|| async { Ok(place(42).await) }).await.unwrap();
@@ -178,6 +199,66 @@ mod organizations {
                     .unwrap();
                 assert_eq!(found.id, leiths.id, "the shop's own #1001");
                 assert_eq!(found.lines.len(), 2);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_events_order_is_read_in_its_shop_from_outside_any() {
+        let bow = common::organization(1, "Bow");
+        let cluster = shops().await;
+        cluster
+            .on(0, async || {
+                laravel::db::table("organizations")
+                    .insert(laravel::db::values! {
+                        id: bow.id,
+                        owner_id: 1,
+                        name: bow.name.as_str(),
+                        slug: bow.slug.as_str(),
+                        created_at: laravel::now(),
+                        updated_at: laravel::now(),
+                    })
+                    .await
+                    .unwrap();
+                let bows = bow.execute(|| async { Ok(place(42).await) }).await.unwrap();
+
+                // A listener's, which no shop is current in.
+                let mut event = common::events::<laravel_orders::OrderPlaced>()
+                    .await
+                    .remove(0);
+                let order = event.order().await.unwrap();
+                assert_eq!((order.id, order.organization_id), (bows.id, bow.id));
+                assert_eq!(order.lines.len(), 2);
+                event.organization_id = 2;
+                let gone = event.order().await.unwrap_err();
+                assert_eq!(common::error(&gone), Error::NotFound, "no shop 2");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_with_no_shop_current_says_so() {
+        let bow = common::organization(1, "Bow");
+        let cluster = shops().await;
+        cluster
+            .on(0, async || {
+                let bows = bow.execute(|| async { Ok(place(42).await) }).await.unwrap();
+
+                // A webhook's handler, which no route put in a shop.
+                for refused in [
+                    Order::find_by_number(&bows.number).await.unwrap_err(),
+                    Order::find_for(42, bows.id).await.unwrap_err(),
+                ] {
+                    assert_eq!(common::error(&refused), Error::NoShop);
+                    assert!(refused.to_string().contains("shop.execute("), "{refused}");
+                    assert!(refused.is_order_not_found());
+                    assert_eq!(refused.status().as_u16(), 404);
+                }
+                let found = bow
+                    .execute(|| Order::find_by_number(&bows.number))
+                    .await
+                    .unwrap();
+                assert_eq!(found.id, bows.id);
             })
             .await;
     }
