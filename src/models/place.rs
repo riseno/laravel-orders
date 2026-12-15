@@ -37,9 +37,12 @@ impl Order {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for an order without lines or a line out of range, [`Error::Money`]
-    /// for lines in two currencies, and [`Error::Config`] without the provider, or for a number
-    /// another order has.
+    /// [`Error::Invalid`] for an order without lines or a line out of range, or a second order
+    /// from one cart, [`Error::Money`] for lines in two currencies, and [`Error::Config`]
+    /// without the provider, for a number another order has, or for a checkout with a discount
+    /// or shipping that laravel-orders' features leave out. From a checkout, also the siblings':
+    /// laravel-inventory's when a hold has expired, and laravel-shipping-calculator's when the
+    /// chosen option's price has changed or it's gone.
     pub fn place(order: impl Into<NewOrder>) -> PendingPlace {
         PendingPlace {
             order: order.into(),
@@ -90,6 +93,12 @@ impl PendingPlace {
         let Self { order, pay_within } = self;
         // First, as the config is the provider's too.
         let numbers = Numbers::resolve().await?;
+        #[cfg(feature = "cart")]
+        crate::integrations::cart::check(&order)?;
+        // Before the totals, which are the confirmed price's. In the cart's checkout, so an
+        // option that's gone or repriced rolls it back.
+        #[cfg(all(feature = "cart", feature = "shipping"))]
+        let order = crate::integrations::shipping::confirm(order).await?;
         let totals = order.totals()?;
         let pay_within = pay_within.unwrap_or_else(|| OrdersConfig::current().pay_within);
         let seconds = pay_within.as_millis().div_ceil(1000);
@@ -132,7 +141,15 @@ impl PendingPlace {
                 expires_at: None,
                 cancel_reason: None,
             })
-            .await?;
+            .await
+            .map_err(|error| match order.cart_id {
+                Some(cart) if db::is_unique_violation(&error) => Error::invalid(
+                    "This cart has already been ordered.",
+                    format!("Order::place(checkout) was called twice for cart {cart}: a cart becomes one order, so place it once per checkout"),
+                )
+                .into(),
+                _ => error,
+            })?;
             for (line, total) in order.lines.iter().zip(&totals.lines) {
                 let (buyable_type, buyable_id) = line.buyable.clone().unzip();
                 create!(OrderLine {
@@ -158,6 +175,10 @@ impl PendingPlace {
                     .filter(col("id").eq(placed.id) & col("organization_id").eq(organization_id))
                     .update(values! { expires_at: clock::later(seconds)? })
                     .await?;
+            }
+            #[cfg(all(feature = "cart", any(feature = "inventory", feature = "discount")))]
+            if let Some(checkout) = &order.checkout {
+                crate::integrations::cart::hand_over(checkout, &placed, seconds).await?;
             }
             let number = numbers.assign(placed.id, organization_id).await?;
             let mut placed = Order::query()
