@@ -177,6 +177,12 @@ async fn a_payment_that_isnt_the_total_is_refused() {
                     given: usd("37.99")
                 }
             );
+            let euros = Payment::new("stripe", "pi_1", Money::of("38.00", "EUR").unwrap());
+            let euros = order.mark_paid(euros).await.unwrap_err();
+            assert!(
+                matches!(error(&euros), Error::AmountMismatch { .. }),
+                "{euros}"
+            );
             order
                 .assert_payment(PaymentStatus::Pending)
                 .assert_history(&[OrderAction::Placed])

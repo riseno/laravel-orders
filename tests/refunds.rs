@@ -265,6 +265,9 @@ async fn a_refund_that_cant_be_right_is_refused_and_records_nothing() {
                     refundable: usd("38.00")
                 }
             );
+            let euros = Money::of("5.00", "EUR").unwrap();
+            let euros = refused(order.refund("re_1").amount(euros)).await;
+            assert!(matches!(euros, Error::Money(_)), "{euros:?}");
             assert!(order.refunds().await.unwrap().is_empty());
             assert_eq!(
                 Outbox::pending().await.unwrap(),

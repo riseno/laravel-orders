@@ -7,7 +7,7 @@ use common::{Cluster, cluster_of, error, events, past, usd};
 use laravel::foundation::Providers;
 use laravel::testing::prelude::*;
 use laravel_orders::prelude::*;
-use laravel_orders::{LatePaymentReceived, OrderCancelled, OrderPaid, OrderRefunded};
+use laravel_orders::{Inbox, LatePaymentReceived, OrderCancelled, OrderPaid, OrderRefunded};
 
 const SERVERS: usize = 3;
 
@@ -200,4 +200,19 @@ async fn servers_placing_paying_refunding_cancelling_and_expiring_at_once_do_eac
             }
         })
         .await;
+}
+
+#[tokio::test]
+async fn a_consumer_racing_on_every_server_runs_once() {
+    let cluster = servers().await;
+    let ran = cluster
+        .race(6, |_| {
+            Box::pin(async {
+                Inbox::once("sales-report", "01JEVENT", async || Ok(()))
+                    .await
+                    .unwrap()
+            })
+        })
+        .await;
+    assert_eq!(ran.iter().filter(|ran| **ran).count(), 1, "{ran:?}");
 }
