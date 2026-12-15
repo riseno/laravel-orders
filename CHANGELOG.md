@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
-0.1.0, the first version: orders for Laravel Rust. A cart checked out once becomes an order with
+2026-12-15. The first version: orders for Laravel Rust. A cart checked out once becomes an order with
 its lines and totals kept as they were, then paid, shipped, refunded and cancelled through one
 state machine under the order's row lock, safe on any number of servers.
 

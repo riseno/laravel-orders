@@ -1,8 +1,10 @@
 # API sketch
 
 **This is the design from before the code, not the API as shipped.** The README and `docs/api.md`
-describe what shipped, and they win wherever they differ. The sketch shows the public API on one
-screen, the concepts it has and the ones it leaves out, and why.
+describe what shipped, and they win wherever they differ. The dogfood added `Order::for_cart`,
+`event.order()`, `order.expire_now()` (feature `testing`) and `Error::NoShop`, and renamed
+`Invalid`'s JSON code to `invalid`; the sketch has none of them. The sketch shows the public API on
+one screen, the concepts it has and the ones it leaves out, and why.
 
 ## The whole package in one screen
 
