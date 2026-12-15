@@ -17,7 +17,7 @@ state machine under the order's row lock, safe on any number of servers.
   scheduled every minute, cancels each order past its time once, and releases its holds and codes.
 - Finding: `Order::find_for(customer, id)` reaches only that customer's order, else `NotFound`;
   `Order::find_by_number` for staff; `OrderPolicy::view` for `authorize`, a 404 for another's.
-- Payments, recorded rather than taken: `order.mark_paid(Payment::new(gateway, reference, total))`,
+- Payments, recorded rather than taken: `order.mark_paid(Payment::new(gateway, reference, amount))`,
   idempotent per gateway and reference, and `Invalid` for a reference another order has. Paid,
   the order sells its holds and redeems its codes; a hold or code that ran out first doesn't
   refuse the payment, and `HoldsLapsed` names it. A late payment is recorded, not applied, and

@@ -19,7 +19,7 @@ let order = Order::place(NewOrder::new().customer(user.id).line(NewLine::new("Sh
 Order::place(checkout).pay_within(2.hours()).await?;            // or .never_expires()
 
 // Paying: record what your gateway took; the same payment twice is recorded once
-order.mark_paid(Payment::new("stripe", "pi_3N..", order.total)).await?;
+order.mark_paid(Payment::new("stripe", "pi_3N..", taken)).await?;   // from the verified webhook
 
 // Fulfilling
 order.fulfil().line(line_id, 1).await?;  order.fulfil().all().await?;

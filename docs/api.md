@@ -228,7 +228,10 @@ order.mark_paid(Payment).await -> OrderPayment
 `reference`, `amount: Money`, `applied: bool` (false for a late payment), `created_at`.
 
 - **Record only** (the owner's decision 1): the app takes the money its own way and tells the
-  order. The amount must be the total: `AmountMismatch { expected, given }` otherwise.
+  order. The amount must be the total: `AmountMismatch { expected, given }` otherwise. Verify the
+  webhook's signature first, and take the order, the reference and the amount from the gateway's
+  verified event: the amount is all the package checks, so pass what the gateway took, never
+  `order.total`.
 - **Once**: `(organization_id, gateway, reference)` is unique, so a webhook sent twice returns the
   payment it recorded and changes nothing, on any number of servers at once. The reference of
   another order's payment is `Invalid`, "That payment is for another order.", and the developer's
@@ -247,7 +250,8 @@ order.mark_paid(Payment).await -> OrderPayment
   `LatePayment` history row and `LatePaymentReceived`, whatever its amount; nothing else changes,
   and nothing is refunded. It's `Ok`, so a webhook answers 200; refund it through your gateway.
   Servers paying one order at once with different payments apply one; the rest are late.
-- A gateway that isn't 1 to 64 characters, or a reference that isn't 1 to 191, is `Invalid`.
+- An amount below zero, a gateway that isn't 1 to 64 characters, or a reference that isn't 1 to
+  191, is `Invalid`.
 
 ## Fulfilment
 
@@ -383,7 +387,7 @@ developer and says what to do; `message()` is for the customer; `code()` is the 
 | `Cancelled` | `is_cancelled` | 409 | This order has been cancelled. | Place a new order, or check `order.is_cancelled()` first |
 | `NotPaid` | `is_not_paid` | 409 | This order hasn't been paid for yet. | Record its payment with `order.mark_paid(..)` first |
 | `NotCancellable` | `is_not_cancellable` | 409 | This order has already started shipping, so it can't be cancelled. | Refund the lines with `order.refund(reference).line(line, n)` |
-| `AmountMismatch { expected, given }` | `is_amount_mismatch` | 422 | The payment doesn't match the order's total. | Record a payment of `order.total`, or refund this one through your gateway |
+| `AmountMismatch { expected, given }` | `is_amount_mismatch` | 422 | The payment doesn't match the order's total. | Refund it through your gateway; pass what the gateway took, never `order.total` |
 | `RefundTooLarge { refundable }` | `is_refund_too_large` | 422 | That's more than can be refunded on this order. | Refund `order.refundable()` at most |
 | `Invalid { reason, message }` | `is_invalid_argument` | 422 | the reason, such as "An order needs at least one item." | Give the argument the message names |
 | `Config { setting, message }` | `is_orders_misconfigured` | 500 | Orders aren't set up yet. | Fix the provider or the setting it names |

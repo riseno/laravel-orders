@@ -197,6 +197,14 @@ async fn a_payment_on_a_cancelled_order_is_late_whatever_its_amount() {
         .on(0, async || {
             let mut order = place().await;
             order.cancel().await.unwrap();
+            let negative = order
+                .mark_paid(Payment::new("stripe", "pi_1", usd("-38.00")))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error(&negative), Error::Invalid { ref message, .. } if message.contains("-38.00 USD")),
+                "{negative}"
+            );
             let payment = order
                 .mark_paid(Payment::new("stripe", "pi_1", usd("1.00")))
                 .await

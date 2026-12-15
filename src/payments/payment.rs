@@ -18,7 +18,8 @@ const LONGEST_REFERENCE: usize = 191;
 const LONGEST_NOTE: usize = 255;
 
 /// A payment the app took for an order, its own way, to record with `order.mark_paid(..)`: the
-/// gateway that took it, the gateway's reference, and the amount, which is the order's total.
+/// gateway that took it, the gateway's reference, and the amount the gateway says it took, which
+/// must be the order's total.
 ///
 /// ```
 /// use laravel_orders::prelude::*;
@@ -56,8 +57,18 @@ impl Payment {
         }
     }
 
-    /// Whether the gateway and reference fit their columns.
+    /// Whether the gateway and reference fit their columns, and the amount is one a gateway could
+    /// have taken.
     fn check(&self) -> Result<(), Error> {
+        if self.amount.is_negative() {
+            return Err(Error::invalid(
+                "That payment can't be recorded.",
+                format!(
+                    "Payment::new(.., .., amount) has an amount of {}: give what the gateway took, which is never below zero",
+                    self.amount
+                ),
+            ));
+        }
         let gateway = self.gateway.chars().count();
         if !(1..=LONGEST_GATEWAY).contains(&gateway) {
             return Err(Error::invalid(
@@ -98,11 +109,14 @@ impl Order {
     /// left is sold and redeemed, the `Paid` history row notes what ran out, and [`HoldsLapsed`]
     /// names it, for the app to hold the stock again and ship, or refund.
     ///
+    /// Call it once the webhook's signature checks out, with the order, reference and amount from
+    /// the gateway's verified event: the amount is all it checks, so never pass `order.total`.
+    ///
     /// ```no_run
     /// use laravel_orders::prelude::*;
     ///
-    /// # async fn example(mut order: Order) -> laravel::Result<()> {
-    /// let payment = order.mark_paid(Payment::new("stripe", "pi_3N4x", order.total)).await?;
+    /// # async fn example(mut order: Order, taken: Money) -> laravel::Result<()> {
+    /// let payment = order.mark_paid(Payment::new("stripe", "pi_3N4x", taken)).await?;
     /// if payment.applied {
     ///     assert_eq!(order.payment_status, PaymentStatus::Paid);
     /// }
@@ -112,9 +126,9 @@ impl Order {
     /// # Errors
     ///
     /// [`Error::AmountMismatch`] when the amount isn't the order's total, [`Error::Invalid`] for
-    /// a gateway that isn't 1 to 64 characters, a reference that isn't 1 to 191, or a gateway and
-    /// reference recorded for another of the shop's orders, and [`Error::NotFound`] for another
-    /// shop's order.
+    /// an amount below zero, a gateway that isn't 1 to 64 characters, a reference that isn't 1 to
+    /// 191, or a gateway and reference recorded for another of the shop's orders, and
+    /// [`Error::NotFound`] for another shop's order.
     pub async fn mark_paid(&mut self, payment: Payment) -> laravel::Result<OrderPayment> {
         payment.check()?;
         self.change(async move |mut order: Self| {

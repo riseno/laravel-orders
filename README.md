@@ -14,7 +14,7 @@ laravel-orders = "0.1"   # features: cart, inventory, discount, shipping, organi
 ```rust,no_run
 # use laravel::Application;
 # use laravel_orders::prelude::*;
-# async fn example(user: i64, id: i64, line: i64, price: Money) -> laravel::Result<()> {
+# async fn example(user: i64, id: i64, line: i64, price: Money, taken: Money) -> laravel::Result<()> {
 # Application::configure().with_providers(|providers| {
 providers.add(OrdersServiceProvider::new());                    // src/app.rs; then `laravel migrate`
 # });
@@ -30,7 +30,7 @@ let order = Order::place(NewOrder::new().customer(user).line(NewLine::new("Shirt
 println!("{}: {} to pay", order.number, order.total);          // "#1001", waiting 30 minutes for payment
 
 let mut order = Order::find_for(user, id).await?;               // an id from a request: theirs, else NotFound
-order.mark_paid(Payment::new("stripe", "pi_3N4x", order.total)).await?;   // what your gateway took, once
+order.mark_paid(Payment::new("stripe", "pi_3N4x", taken)).await?;   // what your gateway says it took, once
 order.fulfil().line(line, 1).await?;                            // or .all()
 order.refund("re_3N4x").line(line, 1).restock().await?;         // or .amount(m), .all()
 order.cancel().because("Customer asked").await?;                // releases its stock and codes
@@ -212,9 +212,11 @@ An id from a request reaches only that customer's order in that shop. Another cu
 
 ```rust,no_run
 # use laravel_orders::prelude::*;
-# async fn example(mut order: Order, intent_id: &str) -> laravel::Result<()> {
-// In your gateway's webhook, with the order it's for
-let payment = order.mark_paid(Payment::new("stripe", intent_id, order.total)).await?;
+# async fn example(number: &str, intent_id: &str, amount_received: i64) -> laravel::Result<()> {
+// In your gateway's webhook, once its signature checks out, with what the gateway's event says
+let mut order = Order::find_by_number(number).await?;
+let taken = Money::of_minor(amount_received, "USD")?;
+let payment = order.mark_paid(Payment::new("stripe", intent_id, taken)).await?;
 if !payment.applied {
     // It came late: refund it through Stripe
 }
@@ -223,6 +225,10 @@ if !payment.applied {
 
 - The package records payments; your app takes them, its own way. The amount must be the total:
   `AmountMismatch` otherwise.
+- Verify the webhook's signature before you call `mark_paid`, and take the order, the reference
+  and the amount from the gateway's verified event, never from the request. The amount is all the
+  package checks, so pass what the gateway says it took: `order.total` there would mark the order
+  paid for whatever the buyer paid.
 - A webhook sent twice records one payment, and returns it: `(gateway, reference)` is unique in
   the shop. The same reference for another order is refused with `Invalid`, "That payment is for
   another order.", on any number of servers.

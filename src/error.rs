@@ -69,7 +69,7 @@ pub enum Error {
 
     /// A payment of `given` was recorded against an order whose total is `expected`.
     #[error(
-        "The payment is {given}, but the order's total is {expected}: record a payment of order.total, or refund this one through your gateway"
+        "The payment is {given}, but the order's total is {expected}: refund it through your gateway, and pass the amount the gateway took, never order.total"
     )]
     #[status(422)]
     AmountMismatch { expected: Money, given: Money },
