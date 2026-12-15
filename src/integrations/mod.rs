@@ -9,7 +9,7 @@ pub(crate) mod cart;
 #[cfg(feature = "discount")]
 mod discount;
 #[cfg(feature = "inventory")]
-mod inventory;
+pub(crate) mod inventory;
 pub(crate) mod organization;
 #[cfg(all(feature = "cart", feature = "shipping"))]
 pub(crate) mod shipping;

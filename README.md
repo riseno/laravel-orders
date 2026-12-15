@@ -273,7 +273,9 @@ order.refund("re_9Q7z").all().await?;                               // all that'
   servers.
 - By lines, each unit refunds its share of the line's total, so a line refunded one unit at a time
   adds up to exactly its total.
-- Stock goes back only with `.restock()`: without it the goods may not have come back.
+- Stock goes back only with `.restock()`: without it the goods may not have come back. It puts
+  back at most what the order took: an order paid after its stock hold ran out, or that held none,
+  puts nothing back, and each line's `restocked_quantity` says what went.
 - Partly refunded, then refunded, with `refunded_at`; `OrderRefunded` goes out.
 
 ## Cancel
@@ -282,7 +284,7 @@ order.refund("re_9Q7z").all().await?;                               // all that'
 # use laravel_orders::prelude::*;
 # async fn example(mut order: Order) -> laravel::Result<()> {
 order.cancel().because("Customer asked").await?;     // unpaid: releases its holds and codes
-order.cancel().refund("re_3N4x").await?;             // paid: a full refund, every line restocked
+order.cancel().refund("re_3N4x").await?;             // paid: a full refund, its sold stock put back
 # Ok(()) }
 ```
 

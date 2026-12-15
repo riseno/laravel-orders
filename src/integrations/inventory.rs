@@ -60,6 +60,21 @@ pub(super) async fn commit(order: &Order) -> laravel::Result<Vec<(i64, i64)>> {
     Ok(lapsed)
 }
 
+/// How many of `variant` `order`'s sold holds took off the shelf: the most a refund can put back.
+pub(crate) async fn sold(order: &Order, variant: i64) -> laravel::Result<i64> {
+    let holds = Hold::query()
+        .filter(
+            Hold::owner_type.eq(Order::META.table)
+                & Hold::owner_id.eq(order.id)
+                & Hold::variant_id.eq(variant)
+                & Hold::status.eq(HoldStatus::Committed)
+                & Hold::counted.eq(true),
+        )
+        .get()
+        .await?;
+    Ok(holds.iter().map(|hold| hold.quantity).sum())
+}
+
 /// Gives back `order`'s holds; without laravel-inventory's provider it holds none.
 pub(super) async fn release(order: &Order) -> laravel::Result<()> {
     if registered() {

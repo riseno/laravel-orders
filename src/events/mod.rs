@@ -145,7 +145,8 @@ events! {
         /// The [`OrderRefund`](crate::OrderRefund)'s id.
         pub refund_id: i64,
         pub amount: Money,
-        /// Whether its lines' stock went back.
+        /// Whether it asked for its lines' stock back; each line's `restocked_quantity` says what
+        /// went.
         pub restocked: bool,
     }
 

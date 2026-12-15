@@ -502,10 +502,12 @@ mod stock {
                 )
                 .await
                 .unwrap();
+                order.hold(&variant, 3).await.unwrap();
                 order.mark_paid(stripe(&order)).await.unwrap();
+                testing::assert_available(&variant, 7).await;
                 order.cancel().refund("re_1").await.unwrap();
                 testing::assert_moved(&variant, MovementReason::Return, 3).await;
-                testing::assert_available(&variant, 13).await;
+                testing::assert_available(&variant, 10).await;
                 assert_eq!(order.lines[0].restocked_quantity, 3);
             })
             .await;

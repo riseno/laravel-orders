@@ -49,7 +49,8 @@ pub struct OrderRefund {
     pub reference: String,
     #[embed]
     pub amount: Money,
-    /// Whether its lines' stock went back.
+    /// Whether it asked for its lines' stock back; each line's `restocked_quantity` says what
+    /// went.
     pub restock: bool,
     pub reason: Option<String>,
     pub created_at: Timestamp,
@@ -198,8 +199,10 @@ impl PendingRefund<'_> {
     }
 
     /// Puts the refunded lines' units back in stock, once, through laravel-inventory, for each
-    /// line whose buyable is its variant. Without it nothing goes back, as the goods may not have
-    /// come back. Without the `inventory` feature it's recorded, and no stock moves.
+    /// line whose buyable is its variant: at most what the order's sold holds took off the shelf,
+    /// so an order paid after its hold ran out, or that held nothing, puts nothing back. Each
+    /// line's `restocked_quantity` says what went back. Without it nothing goes back, as the goods
+    /// may not have come back. Without the `inventory` feature it's recorded, and no stock moves.
     ///
     /// ```no_run
     /// use laravel_orders::prelude::*;
@@ -505,8 +508,19 @@ pub(crate) fn reason_fits(reason: Option<&str>) -> Result<(), Error> {
     }
 }
 
+/// The laravel-inventory variant `line` is of, if it's one.
+#[cfg(feature = "inventory")]
+fn variant_of(line: &OrderLine) -> Option<i64> {
+    line.buyable_id
+        .as_deref()
+        .filter(|_| line.buyable_type.as_deref() == Some(VARIANTS))
+        .and_then(|id| id.parse().ok())
+}
+
 /// Puts `quantity` of `line` back in stock when its buyable is laravel-inventory's variant, keyed
-/// by the refund line `refunded`, so it happens once. A variant that's gone moves nothing.
+/// by the refund line `refunded`, so it happens once: at most what the order's sold holds of the
+/// variant took off the shelf, less what its lines put back already, so stock that never left
+/// isn't added. A variant that's gone moves nothing.
 #[cfg(feature = "inventory")]
 async fn restock(
     order: &Order,
@@ -516,12 +530,7 @@ async fn restock(
 ) -> laravel::Result<()> {
     use laravel_inventory::{Inventory, Variant};
 
-    let Some(id) = line
-        .buyable_id
-        .as_deref()
-        .filter(|_| line.buyable_type.as_deref() == Some(VARIANTS))
-        .and_then(|id| id.parse::<i64>().ok())
-    else {
+    let Some(id) = variant_of(line) else {
         return Ok(());
     };
     let Some(variant) = Variant::query()
@@ -531,6 +540,22 @@ async fn restock(
     else {
         return Ok(());
     };
+    // Read again, as this refund may have put the variant back on another of the lines.
+    let restocked: i64 = OrderLine::query()
+        .filter(
+            OrderLine::order_id.eq(order.id)
+                & OrderLine::organization_id.eq(current_organization()),
+        )
+        .get()
+        .await?
+        .iter()
+        .filter(|line| variant_of(line) == Some(id))
+        .map(|line| line.restocked_quantity)
+        .sum();
+    let quantity = quantity.min(crate::integrations::inventory::sold(order, id).await? - restocked);
+    if quantity < 1 {
+        return Ok(());
+    }
     Inventory::returned(&variant, quantity)
         .reference(order)
         .key(format!("order-refund-line:{refunded}"))

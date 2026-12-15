@@ -294,8 +294,9 @@ order.refund(reference) -> PendingRefund
   so a line refunded a unit at a time adds up to exactly its total.
 - **Once**: `(order_id, reference)` is unique; the same reference again returns the refund.
 - **Restock** (the owner's decision 2): only with `.restock()`, through laravel-inventory, keyed
-  by the refund line so it happens once. Without it nothing goes back: the goods may not have come
-  back.
+  by the refund line so it happens once, and never more than the order's sold holds took: an order
+  paid after its hold ran out, or that held none, puts nothing back. Without it nothing goes back:
+  the goods may not have come back.
 - `PartlyRefunded`, then `Refunded` with `refunded_at`. `OrderRefunded { refund_id, amount,
   restocked }` goes out.
 
@@ -312,8 +313,8 @@ order.cancel() -> PendingCancel
 - **Until a line ships** (the owner's decision 5): once any line has shipped, `NotCancellable`,
   which says to refund the lines instead.
 - **Unpaid**: the holds and code reservations are released. **Paid**: `.refund(reference)` is
-  needed (`Invalid` names it); it records a full refund and restocks every line, which never left
-  (the owner's decision 2).
+  needed (`Invalid` names it); it records a full refund and puts back the stock its holds
+  took, which never left (the owner's decision 2).
 - **Expiry** (the owner's decision 3): `orders:expire` cancels each unpaid order past
   `expires_at` with a conditional update, so on any number of servers each expires once. It sets
   `expired_at` and `cancelled_at`, releases the holds and codes, writes an `Expired` history row,

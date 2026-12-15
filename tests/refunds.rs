@@ -376,11 +376,13 @@ async fn refunding_what_hasnt_shipped_fulfils_the_order() {
 
 #[cfg(feature = "inventory")]
 mod stock {
-    use laravel_inventory::{InventoryServiceProvider, MovementReason, testing};
+    use laravel_inventory::{
+        HoldsStock, Inventory, InventoryServiceProvider, MovementReason, Variant, testing,
+    };
     use laravel_orders::OrderRefunded;
     use laravel_orders::prelude::*;
 
-    use super::{common, paid, shirt};
+    use super::{common, paid, pay, shirt};
 
     async fn cluster() -> common::Cluster {
         common::cluster_of(1, |app| {
@@ -392,24 +394,31 @@ mod stock {
         .await
     }
 
+    /// An order of `quantity` of `variant` on each of `lines` lines, holding `held` of it, paid.
+    async fn sold(variant: &Variant, lines: usize, quantity: i64, held: i64) -> Order {
+        let line = shirt()
+            .quantity(quantity)
+            .buyable("inventory_variants", variant.id);
+        let new = (0..lines).fold(NewOrder::new(), |new, _| new.line(line.clone()));
+        let order = Order::place(new).await.unwrap();
+        order.hold(variant, held).await.unwrap();
+        pay(order).await
+    }
+
     #[tokio::test]
     async fn restocking_puts_the_items_back_once() {
         let cluster = cluster().await;
         cluster
             .on(0, async || {
                 let variant = testing::variant(10).await;
-                let mut order = paid(
-                    shirt()
-                        .quantity(3)
-                        .buyable("inventory_variants", variant.id),
-                )
-                .await;
+                let mut order = sold(&variant, 1, 3, 3).await;
+                testing::assert_available(&variant, 7).await;
                 let line = order.lines[0].id;
                 for _ in 0..2 {
                     order.refund("re_1").line(line, 2).restock().await.unwrap();
                 }
                 testing::assert_moved(&variant, MovementReason::Return, 2).await;
-                testing::assert_available(&variant, 12).await;
+                testing::assert_available(&variant, 9).await;
                 assert_eq!(
                     (
                         order.lines[0].refunded_quantity,
@@ -440,6 +449,59 @@ mod stock {
                 order.refund("re_2").all().await.unwrap();
                 testing::assert_available(&variant, 10).await;
                 assert_eq!(order.lines[0].restocked_quantity, 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stock_the_order_never_took_doesnt_come_back() {
+        let cluster = cluster().await;
+        cluster
+            .on(0, async || {
+                let variant = testing::variant(10).await;
+                let mut held_nothing = paid(
+                    shirt()
+                        .quantity(3)
+                        .buyable("inventory_variants", variant.id),
+                )
+                .await;
+                held_nothing.refund("re_1").all().restock().await.unwrap();
+                testing::assert_available(&variant, 10).await;
+                assert_eq!(held_nothing.lines[0].restocked_quantity, 0);
+
+                // Paid after its hold ran out, so nothing was sold.
+                let lapsed = Order::place(
+                    NewOrder::new().line(
+                        shirt()
+                            .quantity(2)
+                            .buyable("inventory_variants", variant.id),
+                    ),
+                )
+                .await
+                .unwrap();
+                let hold = lapsed.hold(&variant, 2).await.unwrap();
+                testing::expire(&hold).await;
+                Inventory::sweep().await.unwrap();
+                let mut lapsed = pay(lapsed).await;
+                lapsed.refund("re_1").all().restock().await.unwrap();
+                testing::assert_available(&variant, 10).await;
+                assert_eq!(lapsed.lines[0].restocked_quantity, 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn restocking_puts_back_no_more_than_the_holds_took() {
+        let cluster = cluster().await;
+        cluster
+            .on(0, async || {
+                let variant = testing::variant(10).await;
+                let mut order = sold(&variant, 2, 2, 3).await;
+                testing::assert_available(&variant, 7).await;
+                order.refund("re_1").all().restock().await.unwrap();
+                testing::assert_available(&variant, 10).await;
+                let restocked = order.lines.iter().map(|line| line.restocked_quantity);
+                assert_eq!(restocked.sum::<i64>(), 3);
             })
             .await;
     }

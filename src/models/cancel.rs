@@ -10,8 +10,8 @@ use crate::{Error, Order, OrderAction, OrderCancelled, OrderHistory, PaymentStat
 
 impl Order {
     /// Cancels it, until a line ships. An unpaid order's stock holds and code reservations are
-    /// released; a paid one is refunded in full, restocking every line, which never left, so it
-    /// needs its refund's reference from the gateway. [`OrderCancelled`] goes out.
+    /// released; a paid one is refunded in full, putting back the stock its holds took, which never
+    /// left, so it needs its refund's reference from the gateway. [`OrderCancelled`] goes out.
     ///
     /// ```no_run
     /// use laravel_orders::prelude::*;
@@ -64,7 +64,7 @@ impl PendingCancel<'_> {
     }
 
     /// A paid order's refund through the gateway, as `reference`: it's recorded as a refund of
-    /// all that's left, restocking every line. An unpaid order needs none.
+    /// all that's left, restocked. An unpaid order needs none.
     ///
     /// ```no_run
     /// use laravel_orders::prelude::*;
