@@ -3,9 +3,6 @@
 The [README](../README.md) is the guide; this is the lookup. Every item here has a doc comment with
 an example: `cargo doc --open --all-features --features laravel/database-sqlite`.
 
-Pass 1 is being built: an item marked *(step 2)* or *(step 3)* is designed, with this
-signature, and lands in that step.
-
 - [The prelude](#the-prelude)
 - [Setup](#setup)
 - [Settings](#settings)
@@ -233,11 +230,18 @@ order.mark_paid(Payment).await -> OrderPayment
 - **Record only** (the owner's decision 1): the app takes the money its own way and tells the
   order. The amount must be the total: `AmountMismatch { expected, given }` otherwise.
 - **Once**: `(organization_id, gateway, reference)` is unique, so a webhook sent twice returns the
-  payment it recorded and changes nothing, on any number of servers at once.
+  payment it recorded and changes nothing, on any number of servers at once. The reference of
+  another order's payment is `Invalid`, "That payment is for another order.", and the developer's
+  message names that order when it's been read.
 - **Paid**: `Paid`, `paid_at` set, `expires_at` cleared, and in the same transaction the holds
   sold (`inventory`) and the codes redeemed (`discount`, `commit_discounts()`). `OrderPaid` goes
-  out. A sibling's refusal passes through and records nothing, such as laravel-inventory's
-  `HoldExpired` for a hold that ran out first.
+  out.
+- **After a hold ran out**: the money is taken, so the payment is recorded all the same, as for
+  an order that never expires after the siblings' 30 days. What's left is sold and redeemed, the
+  `Paid` history row's note names what ran out ("Paid after its hold ran out: 2 of variant 7,
+  code SUMMER10"), and `HoldsLapsed` goes out. laravel-discount redeems an order's codes all or
+  none, so one code that ran out leaves them all unredeemed, and named. Any other refusal of a
+  sibling's passes through and records nothing.
 - **Late**: a payment for an order that's cancelled, expired, past its `expires_at` before
   `orders:expire` runs, or paid by another payment, is recorded with `applied: false`, a
   `LatePayment` history row and `LatePaymentReceived`, whatever its amount; nothing else changes,
@@ -326,6 +330,7 @@ deduplicate on `id` with `Inbox::once`. Each has `id` (a ULID, the same on every
 | `OrderFulfilled` | `lines: Vec<(i64, i64)>` (line, quantity), `fulfilled` | `fulfil` |
 | `OrderRefunded` | `refund_id`, `amount`, `restocked` | `refund`, `cancel` |
 | `OrderCancelled` | `expired`, `reason` | `cancel`, `orders:expire` |
+| `HoldsLapsed` | `variants: Vec<(i64, i64)>` (variant, quantity), `codes: Vec<String>` | `mark_paid` after a hold or code reservation ran out |
 
 ```rust,ignore
 Outbox::publish().await -> u64                   // the tick's work: publish what's waiting
@@ -459,6 +464,7 @@ Each is left out on purpose; here's where it would go.
 | Waiting for payment | under 30 days | `Invalid`: "This order can't wait that long for payment." |
 | A number of your own | 1 to 64 characters, the shop's alone | `Config` |
 | A payment's gateway, reference | 1 to 64, 1 to 191 characters | `Invalid`: "That payment can't be recorded." |
+| A payment's reference | one order's, per gateway in the shop | `Invalid`: "That payment is for another order." |
 | A refund's reference | 1 to 191 characters | `Invalid`: "A refund needs its reference from the payment gateway." |
 | A refund's or a cancel's reason | up to 255 characters | `Invalid`: "A reason can have up to 255 characters." |
 | Tries of a transaction | 5 | the database's error |
@@ -485,5 +491,6 @@ TEST_DATABASE_URL=mysql://root:password@127.0.0.1:3306/orders \
 ```
 
 CI runs fmt, clippy with `-D warnings` three ways, the tests and the docs on SQLite, and the tests
-on PostgreSQL 16 and MySQL 8.4, on every push. `tests/foundation.rs` places orders on three
-servers at once; `tests/organizations.rs` runs two shops side by side.
+on PostgreSQL 16 and MySQL 8.4, on every push. `tests/distributed.rs` places, pays, refunds,
+cancels and expires orders on three servers at once; `tests/shop.rs` runs a shop with every
+sibling, from cart to refund; `tests/organizations.rs` runs two shops side by side.

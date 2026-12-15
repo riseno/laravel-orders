@@ -3,9 +3,8 @@
 //! each once however many servers run it.
 
 mod common;
-mod direct;
 
-use common::{Cluster, cluster_of, error, usd};
+use common::{Cluster, cluster_of, error, events, past, usd};
 use laravel::db::{self, col, values};
 use laravel::foundation::Providers;
 use laravel::testing::prelude::*;
@@ -39,6 +38,16 @@ async fn placed() -> Order {
         .unwrap()
 }
 
+/// `order`'s total, through Stripe.
+fn stripe(order: &Order) -> Payment {
+    Payment::new("stripe", format!("pi_{}", order.id), order.total)
+}
+
+/// `order` as it's saved now, with its lines.
+async fn reread(order: &Order) -> Order {
+    Order::find_by_number(&order.number).await.unwrap()
+}
+
 /// The customer's message of the `Error::Invalid` `cancel` is refused with.
 async fn invalid(cancel: PendingCancel<'_>) -> String {
     let refused = error(&cancel.await.unwrap_err());
@@ -60,7 +69,7 @@ async fn expire(app: Application) -> u64 {
 
 /// The `OrderCancelled` events, as `(order, expired, reason)`.
 async fn cancelled() -> Vec<(i64, bool, Option<String>)> {
-    direct::events::<OrderCancelled>()
+    events::<OrderCancelled>()
         .await
         .into_iter()
         .map(|event| (event.order_id, event.expired, event.reason))
@@ -133,11 +142,12 @@ async fn a_shipped_line_cant_be_cancelled() {
     cluster
         .on(0, async || {
             let mut order = placed().await;
-            direct::paid(&order).await;
-            direct::shipped(&order, order.lines[0].id, 1).await;
+            order.mark_paid(stripe(&order)).await.unwrap();
+            let line = order.lines[0].id;
+            order.fulfil().line(line, 1).await.unwrap();
             let refused = order.cancel().refund("re_1").await.unwrap_err();
             assert_eq!(error(&refused), Error::NotCancellable);
-            assert!(!direct::reread(&order).await.is_cancelled());
+            assert!(!reread(&order).await.is_cancelled());
             assert!(order.refunds().await.unwrap().is_empty());
         })
         .await;
@@ -149,7 +159,7 @@ async fn cancelling_a_paid_order_refunds_what_was_left() {
     cluster
         .on(0, async || {
             let mut order = placed().await;
-            direct::paid(&order).await;
+            order.mark_paid(stripe(&order)).await.unwrap();
             assert_eq!(
                 invalid(order.cancel()).await,
                 "This order was paid, so cancelling it refunds it."
@@ -197,6 +207,7 @@ async fn cancelling_a_paid_order_refunds_what_was_left() {
             order
                 .assert_history(&[
                     OrderAction::Placed,
+                    OrderAction::Paid,
                     OrderAction::Refunded,
                     OrderAction::Refunded,
                     OrderAction::Cancelled,
@@ -235,7 +246,7 @@ async fn two_servers_expiring_at_once_expire_each_order_once() {
             let mut orders = Vec::new();
             for _ in 0..20 {
                 let order = placed().await;
-                direct::past(&order).await;
+                past(&order).await;
                 orders.push(order);
             }
             orders
@@ -252,7 +263,7 @@ async fn two_servers_expiring_at_once_expire_each_order_once() {
     cluster
         .on(1, async || {
             for order in &orders {
-                let order = direct::reread(order).await;
+                let order = reread(order).await;
                 order
                     .assert_cancelled()
                     .assert_payment(PaymentStatus::Pending);
@@ -278,13 +289,13 @@ async fn expiry_keeps_the_paid_the_waiting_and_the_cancelled() {
     let kept = cluster
         .on(0, async || {
             // Paid as its time ran out: the payment's write came first.
-            let paid = placed().await;
-            direct::paid(&paid).await;
-            direct::past(&paid).await;
+            let mut paid = placed().await;
+            paid.mark_paid(stripe(&paid)).await.unwrap();
+            past(&paid).await;
             let waiting = placed().await;
             let mut cancelled = placed().await;
             cancelled.cancel().await.unwrap();
-            direct::past(&cancelled).await;
+            past(&cancelled).await;
             let never = Order::place(NewOrder::new().line(shirt()))
                 .never_expires()
                 .await
@@ -296,7 +307,7 @@ async fn expiry_keeps_the_paid_the_waiting_and_the_cancelled() {
     cluster
         .on(0, async || {
             for order in &kept {
-                assert!(!direct::reread(order).await.is_expired());
+                assert!(!reread(order).await.is_expired());
             }
         })
         .await;
@@ -343,7 +354,7 @@ mod shops {
     use laravel_organization::prelude::*;
     use laravel_organization::{Organization, OrganizationServiceProvider};
 
-    use super::{cancelled, common, direct, expire, placed};
+    use super::{cancelled, common, expire, placed, reread};
 
     #[model]
     #[derive(Authenticatable)]
@@ -402,7 +413,7 @@ mod shops {
                     let order = shop
                         .execute(|| async {
                             let order = placed().await;
-                            direct::past(&order).await;
+                            common::past(&order).await;
                             Ok(order)
                         })
                         .await
@@ -417,7 +428,7 @@ mod shops {
             .on(0, async || {
                 for (shop, order) in shops.iter().zip(&orders) {
                     shop.execute(|| async {
-                        let order = direct::reread(order).await;
+                        let order = reread(order).await;
                         assert!(order.is_expired());
                         order
                             .assert_history(&[OrderAction::Placed, OrderAction::Expired])
@@ -434,7 +445,6 @@ mod shops {
 
     #[cfg(feature = "inventory")]
     #[tokio::test]
-    #[ignore = "needs step 3's released seam; step 5 un-ignores"]
     async fn expiry_releases_the_holds_in_its_shop() {
         use laravel_inventory::{HoldsStock, testing};
 
@@ -447,7 +457,7 @@ mod shops {
                         let variant = testing::variant(10).await;
                         let order = placed().await;
                         order.hold(&variant, 2).await?;
-                        direct::past(&order).await;
+                        common::past(&order).await;
                         Ok(variant)
                     })
                     .await
@@ -475,7 +485,7 @@ mod stock {
     use laravel_inventory::{HoldsStock, MovementReason, testing};
     use laravel_orders::prelude::*;
 
-    use super::{cluster, direct, placed, shirt};
+    use super::{cluster, placed, shirt, stripe};
 
     #[tokio::test]
     async fn cancelling_a_paid_order_restocks_it() {
@@ -492,7 +502,7 @@ mod stock {
                 )
                 .await
                 .unwrap();
-                direct::paid(&order).await;
+                order.mark_paid(stripe(&order)).await.unwrap();
                 order.cancel().refund("re_1").await.unwrap();
                 testing::assert_moved(&variant, MovementReason::Return, 3).await;
                 testing::assert_available(&variant, 13).await;
@@ -502,7 +512,6 @@ mod stock {
     }
 
     #[tokio::test]
-    #[ignore = "needs step 3's released seam; step 5 un-ignores"]
     async fn cancelling_an_unpaid_order_releases_its_holds() {
         let cluster = cluster(1).await;
         cluster
@@ -526,7 +535,6 @@ mod codes {
     use super::{cluster, placed};
 
     #[tokio::test]
-    #[ignore = "needs step 3's released seam; step 5 un-ignores"]
     async fn cancelling_an_unpaid_order_releases_its_codes() {
         let cluster = cluster(1).await;
         cluster

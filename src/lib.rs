@@ -18,8 +18,8 @@ mod common;
 
 pub use error::{Error, OrderError};
 pub use events::{
-    Inbox, LatePaymentReceived, OrderCancelled, OrderEvent, OrderFulfilled, OrderPaid, OrderPlaced,
-    OrderRefunded, Outbox,
+    HoldsLapsed, Inbox, LatePaymentReceived, OrderCancelled, OrderEvent, OrderFulfilled, OrderPaid,
+    OrderPlaced, OrderRefunded, Outbox,
 };
 pub use models::*;
 pub use payments::*;

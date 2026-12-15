@@ -1,7 +1,10 @@
 //! The `inventory` feature: an order holds stock, taken over from its cart at checkout, sold when
 //! it's paid and given back when it's cancelled.
 
-use laravel_inventory::{HoldsStock, InventoryConfig};
+use std::collections::HashSet;
+
+use laravel::model::Model;
+use laravel_inventory::{Hold, HoldStatus, HoldsStock, InventoryConfig, InventoryError};
 
 use crate::Order;
 
@@ -18,12 +21,43 @@ use crate::Order;
 /// ```
 impl HoldsStock for Order {}
 
-/// Sells `order`'s holds; without laravel-inventory's provider it holds none.
-pub(super) async fn commit(order: &Order) -> laravel::Result<()> {
-    if registered() {
-        order.commit().await?;
+/// Sells `order`'s holds, each that's still active, and returns those that ran out first, as
+/// `(variant_id, quantity)`: the payment is recorded all the same. The latest hold of a variant
+/// is what the order keeps of it; one of a variant that isn't tracked kept nothing. Without
+/// laravel-inventory's provider it holds none.
+pub(super) async fn commit(order: &Order) -> laravel::Result<Vec<(i64, i64)>> {
+    if !registered() {
+        return Ok(vec![]);
     }
-    Ok(())
+    let holds = Hold::query()
+        .filter(Hold::owner_type.eq(Order::META.table) & Hold::owner_id.eq(order.id))
+        .order_by(Hold::id.desc())
+        .get()
+        .await?;
+    let mut variants = HashSet::new();
+    let mut latest: Vec<_> = holds
+        .into_iter()
+        .filter(|hold| variants.insert(hold.variant_id))
+        .collect();
+    // Stock rows locked in one order, as laravel-inventory locks them, so two payments can't
+    // deadlock.
+    latest.sort_by_key(|hold| hold.stock_level_id);
+    let mut lapsed = Vec::new();
+    for hold in latest {
+        let ran_out = match hold.status {
+            HoldStatus::Active => match hold.commit().await {
+                Ok(_) => false,
+                Err(error) if error.is_hold_expired() => true,
+                Err(error) => return Err(error),
+            },
+            status => status == HoldStatus::Expired,
+        };
+        if ran_out && hold.counted {
+            lapsed.push((hold.variant_id, hold.quantity));
+        }
+    }
+    lapsed.sort_unstable();
+    Ok(lapsed)
 }
 
 /// Gives back `order`'s holds; without laravel-inventory's provider it holds none.

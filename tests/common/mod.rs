@@ -11,9 +11,11 @@
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use laravel::db;
+use laravel::db::{self, col, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
+use laravel::time::SignedDuration;
+use laravel_orders::OrderEvent;
 use laravel_orders::prelude::*;
 
 /// Several instances of one application on one database.
@@ -173,6 +175,28 @@ pub fn organization(id: i64, name: &str) -> laravel_organization::Organization {
         "created_at": "2026-12-13T09:00:00Z", "updated_at": "2026-12-13T09:00:00Z",
     }))
     .unwrap()
+}
+
+/// Makes `order`'s time to pay run out an hour ago, as the clock would.
+pub async fn past(order: &Order) {
+    db::table("orders")
+        .filter(col("id").eq(order.id) & col("organization_id").eq(order.organization_id))
+        .update(values! { expires_at: laravel::now() - SignedDuration::from_hours(1) })
+        .await
+        .unwrap();
+}
+
+/// The outbox's events of type `E`, oldest first.
+pub async fn events<E: OrderEvent + serde::de::DeserializeOwned>() -> Vec<E> {
+    db::table("orders_outbox")
+        .filter(col("name").eq(E::NAME))
+        .order_by(col("id").asc())
+        .pluck::<String>("payload")
+        .await
+        .unwrap()
+        .iter()
+        .map(|payload| serde_json::from_str(payload).unwrap())
+        .collect()
 }
 
 pub fn usd(amount: &str) -> Money {

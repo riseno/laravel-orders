@@ -171,4 +171,33 @@ events! {
         pub reference: String,
         pub amount: Money,
     }
+
+    /// An order was paid after some of what it kept ran out, as an order that never expires has
+    /// after the siblings' 30 days: the payment is recorded and the order paid, and what was left
+    /// sold and redeemed. Hold the stock again and ship, or refund.
+    ///
+    /// ```no_run
+    /// use laravel::event::listener;
+    /// use laravel_orders::{HoldsLapsed, Inbox};
+    ///
+    /// #[listener(queued)]
+    /// async fn restock(lapsed: laravel::event::Event<HoldsLapsed>) -> laravel::Result<()> {
+    ///     Inbox::once("paid-after-holds-lapsed", &lapsed.id, async || {
+    ///         for (variant, quantity) in &lapsed.variants {
+    ///             // Hold `quantity` of `variant` again, or refund the order...
+    ///         }
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    HoldsLapsed {
+        /// Each laravel-inventory variant whose hold ran out, and its quantity, which wasn't
+        /// sold.
+        pub variants: Vec<(i64, i64)>,
+        /// Each laravel-discount code that wasn't redeemed. laravel-discount redeems an order's
+        /// codes all or none, so when one's reservation ran out, they're all here.
+        pub codes: Vec<String>,
+    }
 }

@@ -181,12 +181,9 @@ impl PendingPlace {
                 crate::integrations::cart::hand_over(checkout, &placed, seconds).await?;
             }
             let number = numbers.assign(placed.id, organization_id).await?;
-            let mut placed = Order::query()
-                .filter(Order::id.eq(placed.id) & Order::organization_id.eq(organization_id))
-                .first()
-                .await?
-                .ok_or(Error::NotFound)?;
-            placed.load_lines().await?;
+            let placed =
+                Order::read(Order::id.eq(placed.id) & Order::organization_id.eq(organization_id))
+                    .await?;
             OrderHistory::record(&placed, OrderAction::Placed, None).await?;
             outbox::record(&OrderPlaced {
                 id: outbox::id(),

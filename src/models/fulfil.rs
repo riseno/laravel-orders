@@ -123,7 +123,7 @@ impl PendingFulfilment<'_> {
                     shipping = now
                         .lines
                         .iter()
-                        .map(|line| (line.id, left(line)))
+                        .map(|line| (line.id, line.left_to_ship()))
                         .filter(|(_, left)| *left > 0)
                         .collect();
                     if shipping.is_empty() {
@@ -141,7 +141,7 @@ impl PendingFulfilment<'_> {
                         .iter_mut()
                         .find(|line| line.id == id)
                         .ok_or(Error::LineNotFound { line: id })?;
-                    let left = left(line);
+                    let left = line.left_to_ship();
                     if quantity > left {
                         let reason = if left == 0 {
                             format!("No more of {} can ship.", line.title)
@@ -166,7 +166,7 @@ impl PendingFulfilment<'_> {
                     .await?;
                     line.fulfilled_quantity += quantity;
                 }
-                let fulfilled = now.lines.iter().all(|line| left(line) == 0);
+                let fulfilled = now.all_shipped();
                 now.fulfilment_status = if fulfilled {
                     FulfilmentStatus::Fulfilled
                 } else {
@@ -193,11 +193,6 @@ impl PendingFulfilment<'_> {
             .await?;
         Ok(order.clone())
     }
-}
-
-/// What's left of `line` to ship: the units not refunded or shipped.
-fn left(line: &OrderLine) -> i64 {
-    line.quantity - line.refunded_quantity - line.fulfilled_quantity
 }
 
 impl<'a> IntoFuture for PendingFulfilment<'a> {

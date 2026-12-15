@@ -57,7 +57,7 @@ order.assert_payment(PaymentStatus::Paid);  order.assert_total(usd("38.00"));
 | `OrderPayment`, `OrderRefund` | Models: each payment and refund recorded, a refund with its lines |
 | `OrderHistory` | A model: each change of status, when, and why |
 | `Address`, `ShippingMethod` | Values the order keeps: where it goes, and how |
-| Events | `OrderPlaced`, `OrderPaid`, `OrderFulfilled`, `OrderCancelled`, `OrderRefunded`, `LatePaymentReceived` |
+| Events | `OrderPlaced`, `OrderPaid`, `OrderFulfilled`, `OrderCancelled`, `OrderRefunded`, `LatePaymentReceived`, `HoldsLapsed` |
 | `OrdersConfig` | The settings, from `ORDERS_*` variables |
 
 Left out of pass 1: tax, returns, exchanges, invoices, order editing, shipments with tracking,
@@ -100,14 +100,14 @@ cash on delivery, and payment through a gateway. Where they would go:
 
 ## Every public item
 
-`✓` is in the foundation already; the rest is each later step's to build, with this signature.
+`✓` is built. Every item is, as of step 5.
 
 ### Setup
 
 ```rust,ignore
 OrdersServiceProvider::new() -> Self             // ✓ migrations, error rendering, the outbox tick, boot check
     .numbers(f: impl Fn(&Numbering) -> String)   // ✓ a number format of your own
-// step 4: orders:expire, scheduled every minute
+// ✓ orders:expire, scheduled every minute
 ```
 
 ### Settings (`OrdersConfig`, ✓)
@@ -121,7 +121,7 @@ OrdersServiceProvider::new() -> Self             // ✓ migrations, error render
 
 - Boot refuses a setting out of range, naming the variable and the range.
 
-### Placing (✓ from your own lines, step 2 from a checkout)
+### Placing (✓)
 
 ```rust,ignore
 Order::place(impl Into<NewOrder>) -> PendingPlace   // ✓ awaited: Result<Order>
@@ -133,7 +133,7 @@ NewOrder::new() -> NewOrder                      // ✓
     .line(NewLine)                               // ✓ 1 to 250 lines, all in one currency
     .shipping(ShippingMethod)                    // ✓ its price is the order's shipping
     .ship_to(Address)  .bill_to(Address)         // ✓
-impl From<Checkout> for NewOrder                 // step 2, feature `cart`
+impl From<Checkout> for NewOrder                 // ✓ feature `cart`
 
 NewLine::new(title, unit_price: Money) -> NewLine   // ✓
     .quantity(n)                                 // ✓ 1 to 1,000,000,000; 1 by default
@@ -148,16 +148,16 @@ Address::new(country) .name(..) .company(..) .line1(..) .line2(..) .city(..) .re
 
 - **Totals**: subtotal is Σ unit price × quantity, discount Σ the lines' discounts, total
   subtotal − discount + shipping. A line's total is its subtotal − discount. Every discount is on
-  a line, so a refund by lines refunds what the customer paid for them. From a checkout, step 2
+  a line, so a refund by lines refunds what the customer paid for them. From a checkout, it
   spreads laravel-discount's `Pricing` on the lines by `pricing.lines`.
 - **Snapshots**: each line keeps title, SKU, options, unit price, quantity, discount, and the
   buyable's kind and id, so an order reads without the catalogue and never changes when it does.
 - **In one transaction**: the order, its lines, a `Placed` history row and `OrderPlaced` in the
   outbox. From a checkout it's the cart's transaction, so the order and the closed cart commit
-  together. Step 2 adds, in it: the cart's holds moved to the order (`transfer_holds_to`), the
+  together. In it, too: the cart's holds moved to the order (`transfer_holds_to`), the
   codes reserved (`reserve_discounts`), and the shipping option confirmed (`Shipping::confirm`),
   each for the time the order waits for payment plus a minute, or 30 days if it never expires.
-- **Once per cart** (step 2): the cart's checkout closes it once, and a unique
+- **Once per cart**: the cart's checkout closes it once, and a unique
   `(organization_id, cart_id)` refuses a second order for it on any server.
 - **The number** is taken last in the transaction, so a counter row is locked for as little as
   can be. Sequential and dated numbers come from a counter row per organization (and year), so
@@ -210,12 +210,12 @@ order.history() -> Vec<OrderHistory>             // ✓ oldest first
 }
 ```
 
-- **One state machine, under a row lock** (✓ the lock, steps 3 and 4 the changes): every change
+- **One state machine, under a row lock** (✓): every change
   is one transaction that first updates the order row by id *and* organization, which locks it on
   PostgreSQL and MySQL and takes SQLite's write lock, then reads it again and checks the change
   is allowed. Two servers paying or refunding one order take turns, and the second sees the
   first's work, so nothing is paid or refunded twice.
-- **Finding** (step 2):
+- **Finding** (✓):
 
   ```rust,ignore
   Order::find_for(customer: impl Display, id: i64) -> Order   // the customer's, else Err(NotFound)
@@ -227,32 +227,36 @@ order.history() -> Vec<OrderHistory>             // ✓ oldest first
   `organization_id`, and the customer's finder and policy compare `customer_id`. Another
   customer's order is "not found", not "forbidden", so ids can't be probed.
 
-### Paying (step 3)
+### Paying (✓)
 
 ```rust,ignore
 Payment::new(gateway, reference, amount: Money) -> Payment      // ✓
-order.mark_paid(Payment) -> OrderPayment         // step 3
+order.mark_paid(Payment) -> OrderPayment         // ✓
 #[non_exhaustive] pub struct OrderPayment {      // ✓ #[model(table = "order_payments")]
     pub id, order_id, organization_id,
     pub gateway: String,  pub reference: String,  pub amount: Money,
     pub applied: bool,                           // false for a late payment
     pub created_at: Timestamp,
 }
-order.payments() -> Vec<OrderPayment>            // step 3
+order.payments() -> Vec<OrderPayment>            // ✓
 ```
 
 - **Record only** (owner's decision 1): the app takes the money its own way and tells the order.
   The amount must be the total: `Err(AmountMismatch { expected, given })` otherwise.
 - **Idempotent**: `(organization_id, gateway, reference)` is unique, so a repeated webhook
-  returns the payment it recorded and changes nothing.
+  returns the payment it recorded and changes nothing. Another order's reference is
+  `Err(Invalid)`, "That payment is for another order.", on any number of servers.
 - **Paid**: the payment status is `Paid`, `paid_at` set, `expires_at` cleared, and, in the same
   transaction, the holds committed (`order.commit()`) and the codes redeemed
   (`commit_discounts()`). `OrderPaid` goes to the outbox.
+- **After a hold ran out**: the money is taken, so the payment is recorded all the same;
+  what's left is sold and redeemed, the `Paid` row's note names what ran out, and `HoldsLapsed`
+  names it for the app to hold again and ship, or refund.
 - **Late**: a payment for an expired or cancelled order is recorded with `applied: false`, and
   `LatePaymentReceived` fires so the app can refund it through its gateway. Nothing is refunded
   automatically and nothing else changes. `mark_paid` returns it, `Ok`, so a webhook answers 200.
 
-### Fulfilling (step 3)
+### Fulfilling (✓)
 
 ```rust,ignore
 order.fulfil() -> PendingFulfilment
@@ -265,7 +269,7 @@ order.fulfil() -> PendingFulfilment
   ordered and not refunded: `Err(Invalid)`. Partial, then fulfilled, with `fulfilled_at`;
   `OrderFulfilled` names the lines and quantities.
 
-### Refunding (step 4)
+### Refunding (✓)
 
 ```rust,ignore
 order.refund(reference) -> PendingRefund
@@ -284,7 +288,7 @@ order.refund(reference) -> PendingRefund
     pub id, refund_id, order_id, order_line_id, organization_id,
     pub quantity: i64,  pub amount: Money,
 }
-order.refunds() -> Vec<OrderRefund>              // step 4
+order.refunds() -> Vec<OrderRefund>              // ✓
 ```
 
 - Only what was paid: `Err(RefundTooLarge { refundable })` above `paid - refunded`, so the
@@ -298,7 +302,7 @@ order.refunds() -> Vec<OrderRefund>              // step 4
 - Partly refunded, then refunded with `refunded_at`. `OrderRefunded { refund_id, amount,
   restocked }` goes to the outbox.
 
-### Cancelling and expiry (step 4)
+### Cancelling and expiry (✓)
 
 ```rust,ignore
 order.cancel() -> PendingCancel
@@ -347,11 +351,12 @@ Laravel event every second on every server, at least once: deduplicate on `id` w
 
 ```rust,ignore
 OrderPlaced { total }                                        // ✓ recorded by place
-OrderPaid { gateway, reference, amount }                     // step 3
-OrderFulfilled { lines: Vec<(i64, i64)>, fulfilled: bool }   // step 3: (line, quantity) this time
-OrderCancelled { expired: bool, reason: Option<String> }     // step 4
-OrderRefunded { refund_id, amount, restocked: bool }         // step 4
-LatePaymentReceived { gateway, reference, amount }           // step 3
+OrderPaid { gateway, reference, amount }                     // ✓
+OrderFulfilled { lines: Vec<(i64, i64)>, fulfilled: bool }   // ✓ (line, quantity) this time
+OrderCancelled { expired: bool, reason: Option<String> }     // ✓
+OrderRefunded { refund_id, amount, restocked: bool }         // ✓
+LatePaymentReceived { gateway, reference, amount }           // ✓
+HoldsLapsed { variants: Vec<(i64, i64)>, codes: Vec<String> }   // ✓ paid after a hold or code ran out
 Outbox::publish() -> u64   Outbox::pending() -> u64          // ✓
 Inbox::once(consumer, event_id, work) -> bool                // ✓
 ```

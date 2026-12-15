@@ -82,4 +82,10 @@ impl OrderLine {
     pub fn subtotal(&self) -> Result<Money, Error> {
         Ok(self.unit_price.times(self.quantity)?)
     }
+
+    /// How many can still ship: those not refunded, less those shipped. Refunding units that
+    /// shipped leaves none, never fewer.
+    pub(crate) fn left_to_ship(&self) -> i64 {
+        (self.quantity - self.refunded_quantity - self.fulfilled_quantity).max(0)
+    }
 }

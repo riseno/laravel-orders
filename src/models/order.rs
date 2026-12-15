@@ -175,6 +175,11 @@ impl Order {
             .await
     }
 
+    /// Whether every unit not refunded has shipped: what makes it `Fulfilled`.
+    pub(crate) fn all_shipped(&self) -> bool {
+        self.lines.iter().all(|line| line.left_to_ship() == 0)
+    }
+
     /// Loads the lines again, in the order they were placed.
     pub(crate) async fn load_lines(&mut self) -> laravel::Result<()> {
         let organization_id = current_organization();
@@ -214,8 +219,8 @@ impl Order {
         Ok(value)
     }
 
-    /// The order `row` finds, with its lines.
-    async fn read(row: db::Condition) -> laravel::Result<Self> {
+    /// The order `row` finds, with its lines: [`Error::NotFound`] when it finds none.
+    pub(crate) async fn read(row: db::Condition) -> laravel::Result<Self> {
         let mut order = Self::query()
             .filter(row)
             .first()

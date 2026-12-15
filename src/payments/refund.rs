@@ -361,7 +361,6 @@ impl Refund {
         })
         .await?;
         for &(line, quantity, share) in &lines {
-            #[cfg_attr(not(feature = "inventory"), allow(unused_variables))]
             let refunded = create!(OrderRefundLine {
                 refund_id: refund.id,
                 order_id: order.id,
@@ -380,19 +379,22 @@ impl Refund {
             if self.restock {
                 restock(&order, line, quantity, refunded.id).await?;
             }
+            #[cfg(not(feature = "inventory"))]
+            let _ = refunded;
+        }
+        let refunding: Vec<_> = lines
+            .iter()
+            .map(|&(line, quantity, _)| (line.id, quantity))
+            .collect();
+        for line in order.lines.iter_mut() {
+            if let Some((_, quantity)) = refunding.iter().find(|(id, _)| *id == line.id) {
+                line.refunded_quantity += quantity;
+            }
         }
 
         let refunded = order.refunded.add(amount).map_err(Error::Money)?;
         let fully = refunded == order.paid;
-        // Every unit not refunded has shipped, as fulfilling says.
-        let shipped = order.fulfilment_status == FulfilmentStatus::Partial
-            && order.lines.iter().all(|line| {
-                let refunding = lines
-                    .iter()
-                    .find(|(refunded, ..)| refunded.id == line.id)
-                    .map_or(0, |(_, quantity, _)| *quantity);
-                line.quantity - line.refunded_quantity - refunding <= line.fulfilled_quantity
-            });
+        let shipped = order.fulfilment_status == FulfilmentStatus::Partial && order.all_shipped();
         let row = Order::id.eq(order.id) & Order::organization_id.eq(current_organization());
         order.payment_status = if fully {
             PaymentStatus::Refunded

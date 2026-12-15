@@ -2,9 +2,8 @@
 //! left, once per gateway reference on any number of servers, with stock back only when asked.
 
 mod common;
-mod direct;
 
-use common::{cluster, error, usd};
+use common::{cluster, error, events, usd};
 use laravel_orders::prelude::*;
 use laravel_orders::{OrderRefunded, Outbox, PendingRefund};
 
@@ -14,8 +13,13 @@ fn shirt() -> NewLine {
 
 /// An order of `line`, paid in full.
 async fn paid(line: NewLine) -> Order {
-    let order = Order::place(NewOrder::new().line(line)).await.unwrap();
-    direct::paid(&order).await;
+    pay(Order::place(NewOrder::new().line(line)).await.unwrap()).await
+}
+
+/// `order`, paid in full through Stripe.
+async fn pay(mut order: Order) -> Order {
+    let payment = Payment::new("stripe", format!("pi_{}", order.id), order.total);
+    order.mark_paid(payment).await.unwrap();
     order
 }
 
@@ -77,12 +81,13 @@ async fn a_line_refunded_a_unit_at_a_time_adds_up_to_the_line() {
             order
                 .assert_history(&[
                     OrderAction::Placed,
+                    OrderAction::Paid,
                     OrderAction::Refunded,
                     OrderAction::Refunded,
                     OrderAction::Refunded,
                 ])
                 .await;
-            let events: Vec<_> = direct::events::<OrderRefunded>()
+            let events: Vec<_> = events::<OrderRefunded>()
                 .await
                 .into_iter()
                 .map(|event| (event.order_id, event.amount, event.restocked))
@@ -149,14 +154,14 @@ async fn all_refunds_whats_left_shipping_included() {
     let cluster = cluster(1).await;
     cluster
         .on(0, async || {
-            let mut order = Order::place(
+            let mut order = pay(Order::place(
                 NewOrder::new()
                     .line(shirt().quantity(2))
                     .shipping(ShippingMethod::new("Standard", usd("4.00"))),
             )
             .await
-            .unwrap();
-            direct::paid(&order).await;
+            .unwrap())
+            .await;
             let line = order.lines[0].id;
             order.refund("re_1").line(line, 1).await.unwrap();
 
@@ -261,7 +266,11 @@ async fn a_refund_that_cant_be_right_is_refused_and_records_nothing() {
                 }
             );
             assert!(order.refunds().await.unwrap().is_empty());
-            assert_eq!(Outbox::pending().await.unwrap(), 2, "the two placed only");
+            assert_eq!(
+                Outbox::pending().await.unwrap(),
+                3,
+                "the two placed and the one paid only"
+            );
 
             let refund = order.refund("r".repeat(191)).all().await.unwrap();
             assert_eq!(refund.amount, usd("38.00"), "191 characters fit");
@@ -307,7 +316,7 @@ async fn two_servers_refunding_the_last_of_it_at_once_refund_it_once() {
     );
     cluster
         .on(1, async || {
-            let order = direct::reread(&order).await;
+            let order = Order::find_by_number(&order.number).await.unwrap();
             order.assert_payment(PaymentStatus::Refunded);
             assert_eq!(order.refunded, usd("19.00"));
             assert_eq!(order.refunds().await.unwrap().len(), 1);
@@ -339,9 +348,13 @@ async fn the_same_reference_again_is_the_refund_already_recorded() {
                 (usd("19.00"), 1)
             );
             order
-                .assert_history(&[OrderAction::Placed, OrderAction::Refunded])
+                .assert_history(&[
+                    OrderAction::Placed,
+                    OrderAction::Paid,
+                    OrderAction::Refunded,
+                ])
                 .await;
-            assert_eq!(direct::events::<OrderRefunded>().await.len(), 1);
+            assert_eq!(events::<OrderRefunded>().await.len(), 1);
         })
         .await;
 }
@@ -353,7 +366,7 @@ async fn refunding_what_hasnt_shipped_fulfils_the_order() {
         .on(0, async || {
             let mut order = paid(shirt().quantity(2)).await;
             let line = order.lines[0].id;
-            direct::shipped(&order, line, 1).await;
+            order.fulfil().line(line, 1).await.unwrap();
             order.refund("re_1").line(line, 1).await.unwrap();
             order.assert_fulfilment(FulfilmentStatus::Fulfilled);
             assert!(order.fulfilled_at.is_some());
@@ -367,7 +380,7 @@ mod stock {
     use laravel_orders::OrderRefunded;
     use laravel_orders::prelude::*;
 
-    use super::{common, direct, paid, shirt};
+    use super::{common, paid, shirt};
 
     async fn cluster() -> common::Cluster {
         common::cluster_of(1, |app| {
@@ -404,7 +417,7 @@ mod stock {
                     ),
                     (2, 2)
                 );
-                let events = direct::events::<OrderRefunded>().await;
+                let events = common::events::<OrderRefunded>().await;
                 assert!(events.len() == 1 && events[0].restocked);
             })
             .await;

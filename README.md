@@ -5,36 +5,42 @@ becomes an order with its lines and totals kept as they were, then paid, shipped
 refunded through one state machine that's safe on any number of servers, with the stock, codes and
 shipping of the shop's other packages.
 
-**Pass 1 is being built.** Placing an order from your own lines, its number, how long it waits for
-payment, refunding, cancelling and expiring it, its history, the outbox and the organization guard
-work now. The calls marked *(step 2)* or *(step 3)* are designed here and land in the next steps;
-their examples aren't compiled until they do.
-
 ## At a glance
 
 ```toml
 laravel-orders = "0.1"   # features: cart, inventory, discount, shipping, organization
 ```
 
-```rust,ignore
+```rust,no_run
+# use laravel::Application;
+# use laravel_orders::prelude::*;
+# async fn example(user: i64, id: i64, line: i64, price: Money) -> laravel::Result<()> {
+# Application::configure().with_providers(|providers| {
 providers.add(OrdersServiceProvider::new());                    // src/app.rs; then `laravel migrate`
+# });
 
+# #[cfg(feature = "cart")] {
+# let mut cart = laravel_cart::Cart::for_user(user).await?;
+# use laravel_cart::Checkout;
 // From laravel-cart's checkout, in its transaction: the cart's holds, codes and shipping move over
 let order = cart.checkout(async |checkout: Checkout| Order::place(checkout).await).await?;
+# }
 // Or from your own lines
-let order = Order::place(NewOrder::new().customer(user.id).line(NewLine::new("Shirt", price).quantity(2))).await?;
+let order = Order::place(NewOrder::new().customer(user).line(NewLine::new("Shirt", price).quantity(2))).await?;
 println!("{}: {} to pay", order.number, order.total);          // "#1001", waiting 30 minutes for payment
 
-let order = Order::find_for(user.id, id).await?;                // an id from a request: theirs, else NotFound
+let mut order = Order::find_for(user, id).await?;               // an id from a request: theirs, else NotFound
 order.mark_paid(Payment::new("stripe", "pi_3N4x", order.total)).await?;   // what your gateway took, once
-order.fulfil().line(line_id, 1).await?;                         // or .all()
-order.refund("re_3N4x").line(line_id, 1).restock().await?;      // or .amount(m), .all()
+order.fulfil().line(line, 1).await?;                            // or .all()
+order.refund("re_3N4x").line(line, 1).restock().await?;         // or .amount(m), .all()
 order.cancel().because("Customer asked").await?;                // releases its stock and codes
 
 for change in order.history().await? {                          // placed, paid, shipped, refunded, cancelled
     println!("{}: {:?}", change.created_at, change.action);
 }
-// OrderPlaced, OrderPaid, OrderFulfilled, OrderRefunded, OrderCancelled: Laravel events, through an outbox
+// OrderPlaced, OrderPaid, OrderFulfilled, OrderRefunded, OrderCancelled, LatePaymentReceived and
+// HoldsLapsed: Laravel events, through an outbox
+# Ok(()) }
 ```
 
 Every type, method, error, setting and table is in the [reference](docs/api.md).
@@ -218,10 +224,13 @@ if !payment.applied {
 - The package records payments; your app takes them, its own way. The amount must be the total:
   `AmountMismatch` otherwise.
 - A webhook sent twice records one payment, and returns it: `(gateway, reference)` is unique in
-  the shop.
+  the shop. The same reference for another order is refused with `Invalid`, "That payment is for
+  another order.", on any number of servers.
 - Paid, the order stops waiting to expire, sells its stock holds and redeems its codes, in the
-  same transaction, and `OrderPaid` goes out. A hold that ran out first fails the payment with
-  laravel-inventory's `HoldExpired`, and nothing is recorded.
+  same transaction, and `OrderPaid` goes out.
+- The money is taken, so a hold or code that ran out before the payment came doesn't refuse it:
+  what's left is sold and redeemed, the `Paid` history row's note names what ran out, and
+  `HoldsLapsed` goes out, for you to hold the stock again and ship, or refund.
 - A payment that comes late, for an order that's cancelled, expired, past its `expires_at`, or
   paid already by another payment, is recorded whatever its amount, marked not applied, and fires
   `LatePaymentReceived`. Nothing else changes and nothing is refunded: refund it through your
@@ -302,8 +311,8 @@ async fn thank(placed: Event<OrderPlaced>) -> laravel::Result<()> {
 
 - Each change writes its history row and its event in the transaction that made it, so a
   rolled-back change records neither.
-- Events are `OrderPlaced`, `OrderPaid`, `OrderFulfilled`, `OrderRefunded`, `OrderCancelled` and
-  `LatePaymentReceived`, each with the order's id, organization and number. They're published
+- Events are `OrderPlaced`, `OrderPaid`, `OrderFulfilled`, `OrderRefunded`, `OrderCancelled`,
+  `LatePaymentReceived` and `HoldsLapsed`, each with the order's id, organization and number. They're published
   from the outbox by a one-second tick that `serve` runs on every server.
 - Delivery is **at least once**: a listener that mustn't run twice wraps its work in
   `Inbox::once(consumer, event.id, ..)`, as above.
@@ -411,8 +420,10 @@ let unpaid = Order::scoped().filter(Order::payment_status.eq(PaymentStatus::Pend
   turns, and the second sees the first's work, so nothing is paid or refunded twice.
 - Sequential and dated numbers come from a counter row per shop (and year), locked until the order
   commits, so they're unique and have no gaps.
-- `tests/foundation.rs` places twelve orders on three servers at once, on SQLite, PostgreSQL and
-  MySQL, and they're `#1001` to `#1012`.
+- `tests/distributed.rs` runs three servers at once on thirty orders, on SQLite, PostgreSQL and
+  MySQL: placing them (`#1001` to `#1030`), paying each twice, cancelling each twice, refunding
+  more than was paid, and `orders:expire` on every server while late payments come in. Each
+  change is made once.
 
 ## Testing the crate
 

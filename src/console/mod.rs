@@ -8,7 +8,7 @@ use laravel::db::{self, col, values};
 use crate::events::outbox;
 use crate::integrations::{self, organization::current_organization};
 use crate::models::{ATTEMPTS, clock};
-use crate::{Error, Order, OrderAction, OrderCancelled, OrderHistory, PaymentStatus};
+use crate::{Order, OrderAction, OrderCancelled, OrderHistory, PaymentStatus};
 
 /// How many orders one query reads to expire.
 const BATCH: u64 = 500;
@@ -100,12 +100,9 @@ async fn expire_one(id: i64) -> laravel::Result<bool> {
         if changed == 0 {
             return Ok(false);
         }
-        let mut order = Order::query()
-            .filter(Order::id.eq(id) & Order::organization_id.eq(current_organization()))
-            .first()
-            .await?
-            .ok_or(Error::NotFound)?;
-        order.load_lines().await?;
+        let order =
+            Order::read(Order::id.eq(id) & Order::organization_id.eq(current_organization()))
+                .await?;
         OrderHistory::record(&order, OrderAction::Expired, None).await?;
         integrations::released(&order).await?;
         outbox::record(&OrderCancelled {

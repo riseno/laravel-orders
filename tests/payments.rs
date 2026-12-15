@@ -3,11 +3,10 @@
 
 mod common;
 
-use common::{cluster, error, usd};
-use laravel::db::{self, Values, col, values};
+use common::{cluster, error, events, past, usd};
+use laravel::testing::prelude::*;
 use laravel_orders::prelude::*;
-use laravel_orders::{LatePaymentReceived, OrderEvent, OrderPaid};
-use serde::de::DeserializeOwned;
+use laravel_orders::{LatePaymentReceived, OrderPaid};
 
 /// Two shirts: USD 38.00.
 fn shirts() -> NewOrder {
@@ -25,45 +24,18 @@ fn stripe(reference: &str) -> Payment {
     Payment::new("stripe", reference, usd("38.00"))
 }
 
-/// Every `E` in the outbox, oldest first.
-async fn events<E: OrderEvent + DeserializeOwned>() -> Vec<E> {
-    db::table("orders_outbox")
-        .filter(col("name").eq(E::NAME))
-        .order_by("id")
-        .pluck::<String>("payload")
-        .await
-        .unwrap()
-        .iter()
-        .map(|payload| serde_json::from_str(payload).unwrap())
-        .collect()
-}
-
-/// Writes `values` to the order's row, as another of the package's calls would have.
-async fn write(order: &Order, values: Values) {
-    db::table("orders")
-        .filter(col("id").eq(order.id))
-        .update(values)
-        .await
-        .unwrap();
-}
-
 /// The order as it's saved now.
 async fn saved(order: &Order) -> Order {
-    Order::query()
-        .filter(Order::id.eq(order.id))
-        .first()
-        .await
-        .unwrap()
-        .unwrap()
+    Order::find_by_number(&order.number).await.unwrap()
 }
 
 /// Checks `payment` came late to `order`: recorded, not applied, with its event, and the order
-/// left as it was, unpaid.
-async fn assert_late(order: &Order, payment: &OrderPayment) {
+/// left as it was, unpaid, with `history`.
+async fn assert_late(order: &Order, payment: &OrderPayment, history: &[OrderAction]) {
     assert!(!payment.applied, "a late payment isn't applied");
     order
         .assert_payment(PaymentStatus::Pending)
-        .assert_history(&[OrderAction::Placed, OrderAction::LatePayment])
+        .assert_history(history)
         .await;
     assert_eq!((order.paid, order.paid_at), (usd("0.00"), None));
     assert!(events::<OrderPaid>().await.is_empty());
@@ -224,12 +196,21 @@ async fn a_payment_on_a_cancelled_order_is_late_whatever_its_amount() {
     cluster
         .on(0, async || {
             let mut order = place().await;
-            write(&order, values! { cancelled_at: laravel::now() }).await;
+            order.cancel().await.unwrap();
             let payment = order
                 .mark_paid(Payment::new("stripe", "pi_1", usd("1.00")))
                 .await
                 .unwrap();
-            assert_late(&order, &payment).await;
+            assert_late(
+                &order,
+                &payment,
+                &[
+                    OrderAction::Placed,
+                    OrderAction::Cancelled,
+                    OrderAction::LatePayment,
+                ],
+            )
+            .await;
             assert!(order.is_cancelled() && order.expires_at.is_some());
         })
         .await;
@@ -238,17 +219,31 @@ async fn a_payment_on_a_cancelled_order_is_late_whatever_its_amount() {
 #[tokio::test]
 async fn a_payment_on_an_expired_order_is_late() {
     let cluster = cluster(1).await;
+    let order = cluster
+        .on(0, async || {
+            let order = place().await;
+            past(&order).await;
+            order
+        })
+        .await;
+    cluster.apps[0]
+        .command("orders:expire")
+        .await
+        .assert_successful();
     cluster
         .on(0, async || {
-            let mut order = place().await;
-            let now = laravel::now();
-            write(
+            let mut order = order.clone();
+            let payment = order.mark_paid(stripe("pi_1")).await.unwrap();
+            assert_late(
                 &order,
-                values! { cancelled_at: now.clone(), expired_at: now },
+                &payment,
+                &[
+                    OrderAction::Placed,
+                    OrderAction::Expired,
+                    OrderAction::LatePayment,
+                ],
             )
             .await;
-            let payment = order.mark_paid(stripe("pi_1")).await.unwrap();
-            assert_late(&order, &payment).await;
             assert!(order.is_expired());
         })
         .await;
@@ -260,10 +255,14 @@ async fn a_payment_past_expires_at_is_late_before_orders_expire_runs() {
     cluster
         .on(0, async || {
             let mut order = place().await;
-            let past = laravel::now().checked_sub(1.hour()).unwrap();
-            write(&order, values! { expires_at: past }).await;
+            past(&order).await;
             let payment = order.mark_paid(stripe("pi_1")).await.unwrap();
-            assert_late(&order, &payment).await;
+            assert_late(
+                &order,
+                &payment,
+                &[OrderAction::Placed, OrderAction::LatePayment],
+            )
+            .await;
             assert!(!order.is_cancelled() && order.expires_at.is_some());
         })
         .await;
@@ -336,6 +335,63 @@ async fn servers_paying_one_order_at_once_apply_one_payment() {
 }
 
 #[tokio::test]
+async fn one_reference_paying_orders_on_every_server_pays_one_and_refuses_the_rest() {
+    let cluster = cluster(2).await;
+    let orders = cluster
+        .on(0, async || {
+            let mut orders = Vec::new();
+            for _ in 0..4 {
+                orders.push(place().await);
+            }
+            orders
+        })
+        .await;
+    let payments = cluster
+        .race(4, |i| {
+            let mut order = orders[i].clone();
+            Box::pin(async move { order.mark_paid(stripe("pi_1")).await })
+        })
+        .await;
+    let paid: Vec<_> = payments
+        .iter()
+        .filter_map(|paid| paid.as_ref().ok())
+        .collect();
+    assert!(
+        paid.len() == 1 && paid[0].applied,
+        "one pays, the rest are refused: {payments:?}"
+    );
+    for refused in payments.iter().filter_map(|paid| paid.as_ref().err()) {
+        let refused = error(refused);
+        assert!(matches!(refused, Error::Invalid { .. }), "{refused:?}");
+        assert_eq!(refused.message(), "That payment is for another order.");
+    }
+    let paid = paid[0].order_id;
+    cluster
+        .on(1, async || {
+            for order in &orders {
+                let mut order = saved(order).await;
+                if order.id == paid {
+                    order.assert_payment(PaymentStatus::Paid);
+                    continue;
+                }
+                order
+                    .assert_payment(PaymentStatus::Pending)
+                    .assert_history(&[OrderAction::Placed])
+                    .await;
+                assert!(order.payments().await.unwrap().is_empty());
+                // Sent again, it reads the payment, and names its order.
+                let again = order.mark_paid(stripe("pi_1")).await.unwrap_err();
+                assert!(
+                    matches!(error(&again), Error::Invalid { ref message, .. } if message.contains(&format!("recorded for order {paid}"))),
+                    "{again}"
+                );
+            }
+            assert_eq!(events::<OrderPaid>().await.len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn a_gateway_or_reference_that_wont_fit_is_refused() {
     let cluster = cluster(1).await;
     cluster
@@ -371,7 +427,10 @@ async fn a_gateway_or_reference_that_wont_fit_is_refused() {
 /// With laravel-inventory's provider, a paid order's holds are sold.
 #[cfg(feature = "inventory")]
 mod inventory {
-    use laravel_inventory::{HoldsStock, InventoryServiceProvider, MovementReason, testing};
+    use laravel_inventory::{
+        HoldsStock, Inventory, InventoryServiceProvider, MovementReason, testing,
+    };
+    use laravel_orders::HoldsLapsed;
 
     use super::*;
     use common::{Cluster, cluster_of};
@@ -398,6 +457,8 @@ mod inventory {
                 testing::assert_held(&variant, 0).await;
                 testing::assert_available(&variant, 8).await;
                 testing::assert_moved(&variant, MovementReason::Commit, -2).await;
+                assert_eq!(order.history().await.unwrap()[1].note, None);
+                assert!(events::<HoldsLapsed>().await.is_empty());
             })
             .await;
     }
@@ -410,7 +471,7 @@ mod inventory {
                 let variant = testing::variant(10).await;
                 let mut order = place().await;
                 order.hold(&variant, 2).await.unwrap();
-                write(&order, values! { cancelled_at: laravel::now() }).await;
+                past(&order).await;
                 assert!(!order.mark_paid(stripe("pi_1")).await.unwrap().applied);
                 testing::assert_held(&variant, 2).await;
             })
@@ -418,25 +479,58 @@ mod inventory {
     }
 
     #[tokio::test]
-    async fn a_hold_that_ran_out_fails_the_payment_and_records_nothing() {
+    async fn a_hold_that_ran_out_is_paid_all_the_same_and_named() {
+        paid_after_a_hold_ran_out(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_hold_swept_before_the_payment_is_paid_all_the_same_and_named() {
+        paid_after_a_hold_ran_out(true).await;
+    }
+
+    /// Pays an order of a shirt whose hold ran out, `swept` by laravel-inventory first or not, and
+    /// a mug whose hold is active: the payment is recorded, the mug sold and the shirt named.
+    async fn paid_after_a_hold_ran_out(swept: bool) {
         shop()
             .await
             .on(0, async || {
-                let variant = testing::variant(10).await;
+                let (shirt, mug) = (testing::variant(10).await, testing::variant(10).await);
                 let mut order = place().await;
-                let hold = order.hold(&variant, 2).await.unwrap();
-                testing::expire(&hold).await;
-                let failed = order.mark_paid(stripe("pi_1")).await.unwrap_err();
-                assert!(
-                    matches!(
-                        laravel_inventory::Error::from_laravel(&failed),
-                        Some(laravel_inventory::Error::HoldExpired { hold_id }) if *hold_id == hold.id
-                    ),
-                    "{failed}"
+                let lapsed = order.hold(&shirt, 2).await.unwrap();
+                order.hold(&mug, 1).await.unwrap();
+                testing::expire(&lapsed).await;
+                if swept {
+                    Inventory::sweep().await.unwrap();
+                }
+                assert!(order.mark_paid(stripe("pi_1")).await.unwrap().applied);
+                order
+                    .assert_payment(PaymentStatus::Paid)
+                    .assert_history(&[OrderAction::Placed, OrderAction::Paid])
+                    .await;
+                testing::assert_moved(&mug, MovementReason::Commit, -1).await;
+                testing::assert_available(&mug, 9).await;
+                // The shirts weren't sold: laravel-inventory's sweep gives them back.
+                Inventory::sweep().await.unwrap();
+                testing::assert_held(&shirt, 0).await;
+                testing::assert_available(&shirt, 10).await;
+
+                let note = order.history().await.unwrap().pop().unwrap().note;
+                assert_eq!(
+                    note,
+                    Some(format!(
+                        "Paid after its hold ran out: 2 of variant {}",
+                        shirt.id
+                    ))
                 );
-                assert!(order.payments().await.unwrap().is_empty());
-                assert!(events::<OrderPaid>().await.is_empty());
-                saved(&order).await.assert_payment(PaymentStatus::Pending);
+                assert_eq!(events::<OrderPaid>().await.len(), 1);
+                let lapsed = events::<HoldsLapsed>().await;
+                assert_eq!(
+                    lapsed
+                        .iter()
+                        .map(|event| (event.order_id, event.variants.clone(), event.codes.len()))
+                        .collect::<Vec<_>>(),
+                    [(order.id, vec![(shirt.id, 2)], 0)]
+                );
             })
             .await;
     }
@@ -446,26 +540,35 @@ mod inventory {
 #[cfg(feature = "discount")]
 mod discount {
     use laravel_discount::{Discount, DiscountServiceProvider, RedeemsDiscounts, testing};
+    use laravel_orders::HoldsLapsed;
 
     use super::*;
-    use common::cluster_of;
+    use common::{Cluster, cluster_of};
 
-    #[tokio::test]
-    async fn paying_redeems_the_orders_codes_and_a_late_payment_doesnt() {
-        let cluster = cluster_of(1, |app| {
+    async fn shop() -> Cluster {
+        cluster_of(1, |app| {
             app.with_providers(|providers| {
                 providers.add(DiscountServiceProvider::new());
                 providers.add(OrdersServiceProvider::new());
             })
         })
-        .await;
-        cluster
+        .await
+    }
+
+    /// SUMMER10's pricing of two shirts, for an order to reserve.
+    async fn summer() -> laravel_discount::Pricing {
+        Discount::code("SUMMER10").percent(10).await.unwrap();
+        Discount::price(testing::basket([("TSHIRT", 2, "19.00")]).code("summer10"))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn paying_redeems_the_orders_codes_and_a_late_payment_doesnt() {
+        shop()
+            .await
             .on(0, async || {
-                Discount::code("SUMMER10").percent(10).await.unwrap();
-                let pricing =
-                    Discount::price(testing::basket([("TSHIRT", 2, "19.00")]).code("summer10"))
-                        .await
-                        .unwrap();
+                let pricing = summer().await;
                 let (mut paid, mut late) = (place().await, place().await);
                 paid.reserve_discounts(&pricing).await.unwrap();
                 late.reserve_discounts(&pricing).await.unwrap();
@@ -473,9 +576,38 @@ mod discount {
                 paid.mark_paid(stripe("pi_1")).await.unwrap();
                 testing::assert_redeemed(&paid, &["SUMMER10"]).await;
 
-                write(&late, values! { cancelled_at: laravel::now() }).await;
+                past(&late).await;
                 late.mark_paid(stripe("pi_2")).await.unwrap();
                 testing::assert_redeemed(&late, &[]).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_code_that_ran_out_is_paid_all_the_same_and_named() {
+        shop()
+            .await
+            .on(0, async || {
+                let pricing = summer().await;
+                let mut order = place().await;
+                order.reserve_discounts(&pricing).await.unwrap();
+                testing::expire(&order).await;
+                assert!(order.mark_paid(stripe("pi_1")).await.unwrap().applied);
+                order.assert_payment(PaymentStatus::Paid);
+                testing::assert_redeemed(&order, &[]).await;
+                let note = order.history().await.unwrap().pop().unwrap().note;
+                assert_eq!(
+                    note.as_deref(),
+                    Some("Paid after its hold ran out: code SUMMER10")
+                );
+                let lapsed = events::<HoldsLapsed>().await;
+                assert_eq!(
+                    lapsed
+                        .iter()
+                        .map(|event| (event.variants.len(), event.codes.clone()))
+                        .collect::<Vec<_>>(),
+                    [(0, vec!["SUMMER10".to_owned()])]
+                );
             })
             .await;
     }

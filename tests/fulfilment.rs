@@ -4,9 +4,8 @@
 mod common;
 
 use common::{cluster, error, usd};
-use laravel::db::{self, Values, col, values};
+use laravel_orders::OrderFulfilled;
 use laravel_orders::prelude::*;
-use laravel_orders::{OrderEvent, OrderFulfilled};
 
 /// Two shirts and a mug, paid: `(order, shirt, mug)`, the lines' ids.
 async fn paid() -> (Order, i64, i64) {
@@ -36,24 +35,7 @@ async fn unpaid() -> Order {
 
 /// Every `OrderFulfilled` in the outbox, oldest first.
 async fn fulfilled() -> Vec<OrderFulfilled> {
-    db::table("orders_outbox")
-        .filter(col("name").eq(OrderFulfilled::NAME))
-        .order_by("id")
-        .pluck::<String>("payload")
-        .await
-        .unwrap()
-        .iter()
-        .map(|payload| serde_json::from_str(payload).unwrap())
-        .collect()
-}
-
-/// Writes `values` to `table`'s row `id`, as another of the package's calls would have.
-async fn write(table: &str, id: i64, values: Values) {
-    db::table(table)
-        .filter(col("id").eq(id))
-        .update(values)
-        .await
-        .unwrap();
+    common::events().await
 }
 
 /// How many of each line have shipped, in the order they were placed.
@@ -143,7 +125,7 @@ async fn an_unpaid_or_cancelled_order_doesnt_ship() {
             let unpaid = order.fulfil().all().await.unwrap_err();
             assert_eq!(error(&unpaid), Error::NotPaid);
 
-            write("orders", order.id, values! { cancelled_at: laravel::now() }).await;
+            order.cancel().await.unwrap();
             let cancelled = order.fulfil().all().await.unwrap_err();
             assert_eq!(error(&cancelled), Error::Cancelled);
             assert!(fulfilled().await.is_empty());
@@ -157,12 +139,8 @@ async fn a_partly_refunded_order_ships() {
     cluster
         .on(0, async || {
             let (mut order, ..) = paid().await;
-            write(
-                "orders",
-                order.id,
-                values! { payment_status: PaymentStatus::PartlyRefunded },
-            )
-            .await;
+            order.refund("re_1").amount(usd("5.00")).await.unwrap();
+            order.assert_payment(PaymentStatus::PartlyRefunded);
             order.fulfil().all().await.unwrap();
             order.assert_fulfilment(FulfilmentStatus::Fulfilled);
         })
@@ -240,7 +218,7 @@ async fn refunded_units_dont_ship() {
     cluster
         .on(0, async || {
             let (mut order, shirt, mug) = paid().await;
-            write("order_lines", shirt, values! { refunded_quantity: 1 }).await;
+            order.refund("re_1").line(shirt, 1).await.unwrap();
             order.fulfil().all().await.unwrap();
             assert_eq!(shipped(&order), [1, 1]);
             order.assert_fulfilment(FulfilmentStatus::Fulfilled);
@@ -248,6 +226,26 @@ async fn refunded_units_dont_ship() {
 
             let refunded = order.fulfil().line(shirt, 1).await.unwrap_err();
             assert_eq!(refused(&refunded), "No more of Shirt can ship.");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_shipped_unit_refunded_leaves_none_of_its_line_to_ship() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let (mut order, shirt, mug) = paid().await;
+            order.fulfil().line(shirt, 2).await.unwrap();
+            // One came back: refunded after it shipped.
+            order.refund("re_1").line(shirt, 1).await.unwrap();
+            order.assert_fulfilment(FulfilmentStatus::Partial);
+
+            order.fulfil().line(mug, 1).await.unwrap();
+            order.assert_fulfilment(FulfilmentStatus::Fulfilled);
+            assert!(order.fulfilled_at.is_some());
+            let none_left = order.fulfil().line(shirt, 1).await.unwrap_err();
+            assert_eq!(refused(&none_left), "No more of Shirt can ship.");
         })
         .await;
 }

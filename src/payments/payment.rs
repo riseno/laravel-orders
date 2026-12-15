@@ -1,16 +1,21 @@
+use laravel::db;
 use laravel::model::{create, model, update};
 use laravel::time::Timestamp;
 use laravel_currency::Money;
 
 use crate::events::outbox;
-use crate::integrations::{self, organization::current_organization};
+use crate::integrations::{self, Lapsed, organization::current_organization};
 use crate::models::clock;
 use crate::{
-    Error, LatePaymentReceived, Order, OrderAction, OrderHistory, OrderPaid, PaymentStatus,
+    Error, HoldsLapsed, LatePaymentReceived, Order, OrderAction, OrderHistory, OrderPaid,
+    PaymentStatus,
 };
 
 const LONGEST_GATEWAY: usize = 64;
 const LONGEST_REFERENCE: usize = 191;
+
+/// The longest history note, as its column has it.
+const LONGEST_NOTE: usize = 255;
 
 /// A payment the app took for an order, its own way, to record with `order.mark_paid(..)`: the
 /// gateway that took it, the gateway's reference, and the amount, which is the order's total.
@@ -88,6 +93,11 @@ impl Order {
     /// row and [`LatePaymentReceived`], whatever its amount, and nothing else changes: it's
     /// `Ok`, so the webhook answers 200, and it's the app's to refund through the gateway.
     ///
+    /// The money is taken, so a payment is recorded even when a hold or code reservation ran out
+    /// before it came, as an order that never expires has after the siblings' 30 days: what's
+    /// left is sold and redeemed, the `Paid` history row notes what ran out, and [`HoldsLapsed`]
+    /// names it, for the app to hold the stock again and ship, or refund.
+    ///
     /// ```no_run
     /// use laravel_orders::prelude::*;
     ///
@@ -102,9 +112,9 @@ impl Order {
     /// # Errors
     ///
     /// [`Error::AmountMismatch`] when the amount isn't the order's total, [`Error::Invalid`] for
-    /// a gateway that isn't 1 to 64 characters or a reference that isn't 1 to 191, and
-    /// [`Error::NotFound`] for another shop's order. A sibling's error passes through, such as
-    /// laravel-inventory's `HoldExpired` when one of the order's holds ran out of time.
+    /// a gateway that isn't 1 to 64 characters, a reference that isn't 1 to 191, or a gateway and
+    /// reference recorded for another of the shop's orders, and [`Error::NotFound`] for another
+    /// shop's order.
     pub async fn mark_paid(&mut self, payment: Payment) -> laravel::Result<OrderPayment> {
         payment.check()?;
         self.change(async move |mut order: Self| {
@@ -118,6 +128,9 @@ impl Order {
                 .first()
                 .await?;
             if let Some(recorded) = recorded {
+                if recorded.order_id != order.id {
+                    return Err(another_orders(&payment, Some(recorded.order_id)).into());
+                }
                 return Ok(recorded);
             }
             let row = Self::id.eq(order.id) & Self::organization_id.eq(organization_id);
@@ -141,7 +154,15 @@ impl Order {
                 amount: payment.amount,
                 applied: !late,
             })
-            .await?;
+            .await
+            // Another order took the reference as this one read it, on another server.
+            .map_err(|error| {
+                if db::is_unique_violation(&error) {
+                    another_orders(&payment, None).into()
+                } else {
+                    error
+                }
+            })?;
             let Payment {
                 gateway,
                 reference,
@@ -168,19 +189,30 @@ impl Order {
                     expires_at: None,
                 })
                 .await?;
-                integrations::paid(&order).await?;
+                let lapsed = integrations::paid(&order).await?;
                 order.payment_status = PaymentStatus::Paid;
-                OrderHistory::record(&order, OrderAction::Paid, None).await?;
+                OrderHistory::record(&order, OrderAction::Paid, note(&lapsed).as_deref()).await?;
                 outbox::record(&OrderPaid {
                     id,
                     order_id,
                     organization_id,
-                    number,
+                    number: number.clone(),
                     gateway,
                     reference,
                     amount,
                 })
                 .await?;
+                if !lapsed.variants.is_empty() || !lapsed.codes.is_empty() {
+                    outbox::record(&HoldsLapsed {
+                        id: outbox::id(),
+                        order_id,
+                        organization_id,
+                        number,
+                        variants: lapsed.variants,
+                        codes: lapsed.codes,
+                    })
+                    .await?;
+                }
             }
             Ok(recorded)
         })
@@ -214,6 +246,39 @@ impl Order {
     }
 }
 
+/// The refusal of `payment`, recorded for the order `other`, when it's been read.
+fn another_orders(payment: &Payment, other: Option<i64>) -> Error {
+    let Payment {
+        gateway, reference, ..
+    } = payment;
+    let other = other.map_or_else(
+        || "another of the shop's orders".to_owned(),
+        |other| format!("order {other}"),
+    );
+    Error::invalid(
+        "That payment is for another order.",
+        format!(
+            "Payment::new(\"{gateway}\", \"{reference}\", ..) is recorded for {other}: a payment pays one order, so give this order's own payment's reference"
+        ),
+    )
+}
+
+/// The `Paid` history row's note of what ran out before the payment came, if anything did.
+fn note(lapsed: &Lapsed) -> Option<String> {
+    let mut ran_out: Vec<_> = lapsed
+        .variants
+        .iter()
+        .map(|(variant, quantity)| format!("{quantity} of variant {variant}"))
+        .collect();
+    ran_out.extend(lapsed.codes.iter().map(|code| format!("code {code}")));
+    (!ran_out.is_empty()).then(|| {
+        format!("Paid after its hold ran out: {}", ran_out.join(", "))
+            .chars()
+            .take(LONGEST_NOTE)
+            .collect()
+    })
+}
+
 /// A payment recorded for an order. Read an order's with `order.payments()`.
 ///
 /// ```no_run
@@ -245,4 +310,31 @@ pub struct OrderPayment {
     /// expired or paid, which is the app's to refund.
     pub applied: bool,
     pub created_at: Timestamp,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_what_ran_out_within_the_column() {
+        let lapsed = Lapsed {
+            variants: vec![(7, 2)],
+            codes: vec!["SUMMER10".to_owned()],
+        };
+        assert_eq!(
+            note(&lapsed).as_deref(),
+            Some("Paid after its hold ran out: 2 of variant 7, code SUMMER10")
+        );
+        let lapsed = Lapsed {
+            variants: (1..=100).map(|variant| (variant, 1)).collect(),
+            codes: vec![],
+        };
+        assert_eq!(note(&lapsed).unwrap().chars().count(), LONGEST_NOTE);
+        let lapsed = Lapsed {
+            variants: vec![],
+            codes: vec![],
+        };
+        assert_eq!(note(&lapsed), None);
+    }
 }

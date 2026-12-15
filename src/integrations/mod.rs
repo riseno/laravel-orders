@@ -17,23 +17,35 @@ pub(crate) mod shipping;
 use crate::Order;
 
 /// What the sibling packages do when `order` is paid, in the payment's transaction: with
-/// `inventory` its holds are sold (`order.commit()`), with `discount` its codes redeemed
-/// (`order.commit_discounts()`). A sibling whose provider isn't registered holds nothing.
-pub(crate) async fn paid(order: &Order) -> laravel::Result<()> {
+/// `inventory` its holds are sold, with `discount` its codes redeemed. Returns what ran out
+/// first, which the payment records rather than refuse: the money is taken. A sibling whose
+/// provider isn't registered holds nothing.
+pub(crate) async fn paid(order: &Order) -> laravel::Result<Lapsed> {
     #[cfg(not(any(feature = "inventory", feature = "discount")))]
     let _ = order;
-    #[cfg(feature = "inventory")]
-    inventory::commit(order).await?;
-    #[cfg(feature = "discount")]
-    discount::commit(order).await?;
-    Ok(())
+    Ok(Lapsed {
+        #[cfg(feature = "inventory")]
+        variants: inventory::commit(order).await?,
+        #[cfg(not(feature = "inventory"))]
+        variants: Vec::new(),
+        #[cfg(feature = "discount")]
+        codes: discount::commit(order).await?,
+        #[cfg(not(feature = "discount"))]
+        codes: Vec::new(),
+    })
+}
+
+/// What an order kept for its payment that ran out before it came: each stock hold's variant and
+/// quantity, and each code.
+pub(crate) struct Lapsed {
+    pub(crate) variants: Vec<(i64, i64)>,
+    pub(crate) codes: Vec<String>,
 }
 
 /// What the sibling packages do when unpaid `order` is cancelled or expires, in its
 /// transaction: with `inventory` its holds are released (`order.release()`), with `discount` its
 /// code reservations (`order.release_discounts()`). A sibling whose provider isn't registered
 /// holds nothing.
-#[allow(dead_code, reason = "step 4 calls it from cancel and orders:expire")]
 pub(crate) async fn released(order: &Order) -> laravel::Result<()> {
     #[cfg(not(any(feature = "inventory", feature = "discount")))]
     let _ = order;
