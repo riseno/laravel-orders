@@ -14,8 +14,8 @@ signature, and lands in that step.
 - [Lines](#lines)
 - [Numbers](#numbers)
 - [Finding](#finding)
-- [Payments](#payments) *(step 3)*
-- [Fulfilment](#fulfilment) *(step 3)*
+- [Payments](#payments)
+- [Fulfilment](#fulfilment)
 - [Refunds](#refunds) *(step 4)*
 - [Cancelling and expiry](#cancelling-and-expiry) *(step 4)*
 - [Events](#events)
@@ -158,7 +158,7 @@ order.refundable() -> Result<Money, Error>       // paid less refunded
 order.is_cancelled() -> bool                     // cancelled, or expired
 order.is_expired() -> bool
 order.history().await -> Vec<OrderHistory>       // oldest first
-order.payments().await -> Vec<OrderPayment>      // (step 3)
+order.payments().await -> Vec<OrderPayment>      // oldest first, late ones too
 order.refunds().await -> Vec<OrderRefund>        // (step 4)
 ```
 
@@ -222,8 +222,6 @@ Another customer's order is "not found", not "forbidden", so ids can't be probed
 
 ## Payments
 
-*(step 3)*
-
 ```rust,ignore
 Payment::new(gateway, reference, amount: Money) -> Payment  // what your gateway took
 order.mark_paid(Payment).await -> OrderPayment
@@ -235,17 +233,19 @@ order.mark_paid(Payment).await -> OrderPayment
 - **Record only** (the owner's decision 1): the app takes the money its own way and tells the
   order. The amount must be the total: `AmountMismatch { expected, given }` otherwise.
 - **Once**: `(organization_id, gateway, reference)` is unique, so a webhook sent twice returns the
-  payment it recorded and changes nothing.
+  payment it recorded and changes nothing, on any number of servers at once.
 - **Paid**: `Paid`, `paid_at` set, `expires_at` cleared, and in the same transaction the holds
   sold (`inventory`) and the codes redeemed (`discount`, `commit_discounts()`). `OrderPaid` goes
-  out.
-- **Late**: a payment for a cancelled or expired order is recorded with `applied: false`, a
-  `LatePayment` history row and `LatePaymentReceived`; nothing else changes, and nothing is
-  refunded. It's `Ok`, so a webhook answers 200; refund it through your gateway.
+  out. A sibling's refusal passes through and records nothing, such as laravel-inventory's
+  `HoldExpired` for a hold that ran out first.
+- **Late**: a payment for an order that's cancelled, expired, past its `expires_at` before
+  `orders:expire` runs, or paid by another payment, is recorded with `applied: false`, a
+  `LatePayment` history row and `LatePaymentReceived`, whatever its amount; nothing else changes,
+  and nothing is refunded. It's `Ok`, so a webhook answers 200; refund it through your gateway.
+  Servers paying one order at once with different payments apply one; the rest are late.
+- A gateway that isn't 1 to 64 characters, or a reference that isn't 1 to 191, is `Invalid`.
 
 ## Fulfilment
-
-*(step 3)*
 
 ```rust,ignore
 order.fulfil() -> PendingFulfilment
@@ -255,9 +255,12 @@ order.fulfil() -> PendingFulfilment
 ```
 
 Only a paid or partly refunded order ships: `NotPaid` otherwise, `Cancelled` once cancelled. A
-line can't ship more than was ordered and not refunded: `Invalid`. A line of another order is
-`LineNotFound`. `Partial`, then `Fulfilled` with `fulfilled_at`; `OrderFulfilled` names the
-lines and quantities that shipped this time.
+line can't ship more than was ordered and not refunded, less what's shipped: `Invalid`, "Only 2 of
+Shirt can ship." or "No more of Shirt can ship.", and nothing in the call ships. A line of
+another order is `LineNotFound`. `Invalid` too for neither `.line(..)` nor `.all()`, or both, a
+quantity under 1, and `.all()` with nothing left. A line given twice ships both quantities.
+`Partial`, then `Fulfilled` with `fulfilled_at`; `OrderFulfilled` names the lines and quantities
+that shipped this time. Servers shipping the last unit at once ship it once.
 
 ## Refunds
 
@@ -322,9 +325,9 @@ deduplicate on `id` with `Inbox::once`. Each has `id` (a ULID, the same on every
 | Event | Its own fields | From |
 | --- | --- | --- |
 | `OrderPlaced` | `total` | `place` |
-| `OrderPaid` | `gateway`, `reference`, `amount` | `mark_paid` *(step 3)* |
-| `LatePaymentReceived` | `gateway`, `reference`, `amount` | `mark_paid` on a cancelled order *(step 3)* |
-| `OrderFulfilled` | `lines: Vec<(i64, i64)>` (line, quantity), `fulfilled` | `fulfil` *(step 3)* |
+| `OrderPaid` | `gateway`, `reference`, `amount` | `mark_paid` |
+| `LatePaymentReceived` | `gateway`, `reference`, `amount` | `mark_paid` on a cancelled, expired or paid order, or one past `expires_at` |
+| `OrderFulfilled` | `lines: Vec<(i64, i64)>` (line, quantity), `fulfilled` | `fulfil` |
 | `OrderRefunded` | `refund_id`, `amount`, `restocked` | `refund`, `cancel` *(step 4)* |
 | `OrderCancelled` | `expired`, `reason` | `cancel`, `orders:expire` *(step 4)* |
 
@@ -459,7 +462,7 @@ Each is left out on purpose; here's where it would go.
 | An email | up to 255 characters, with an `@` | `Invalid`: "That email address isn't valid." |
 | Waiting for payment | under 30 days | `Invalid`: "This order can't wait that long for payment." |
 | A number of your own | 1 to 64 characters, the shop's alone | `Config` |
-| A payment's gateway, reference | 1 to 64, 1 to 191 characters *(step 3)* | `Invalid` |
+| A payment's gateway, reference | 1 to 64, 1 to 191 characters | `Invalid`: "That payment can't be recorded." |
 | Tries of a transaction | 5 | the database's error |
 
 ## Testing the crate

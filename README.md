@@ -26,8 +26,8 @@ let order = Order::place(NewOrder::new().customer(user.id).line(NewLine::new("Sh
 println!("{}: {} to pay", order.number, order.total);          // "#1001", waiting 30 minutes for payment
 
 let order = Order::find_for(user.id, id).await?;                // an id from a request: theirs, else NotFound
-order.mark_paid(Payment::new("stripe", "pi_3N4x", order.total)).await?;   // what your gateway took, once (step 3)
-order.fulfil().line(line_id, 1).await?;                         // or .all() (step 3)
+order.mark_paid(Payment::new("stripe", "pi_3N4x", order.total)).await?;   // what your gateway took, once
+order.fulfil().line(line_id, 1).await?;                         // or .all()
 order.refund("re_3N4x").line(line_id, 1).restock().await?;      // or .amount(m), .all() (step 4)
 order.cancel().because("Customer asked").await?;                // releases its stock and codes (step 4)
 
@@ -46,8 +46,8 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 - [Order numbers](#order-numbers)
 - [Waiting for payment](#waiting-for-payment)
 - [Find an order](#find-an-order)
-- [Record a payment](#record-a-payment) *(step 3)*
-- [Ship it](#ship-it) *(step 3)*
+- [Record a payment](#record-a-payment)
+- [Ship it](#ship-it)
 - [Refund](#refund) *(step 4)*
 - [Cancel](#cancel) *(step 4)*
 - [History and events](#history-and-events)
@@ -204,34 +204,43 @@ An id from a request reaches only that customer's order in that shop. Another cu
 
 ## Record a payment
 
-*(step 3)*
-
-```rust,ignore
-// In your gateway's webhook
-let mut order = Order::find_by_number(&intent.metadata["order"]).await?;
-order.mark_paid(Payment::new("stripe", &intent.id, order.total)).await?;
+```rust,no_run
+# use laravel_orders::prelude::*;
+# async fn example(mut order: Order, intent_id: &str) -> laravel::Result<()> {
+// In your gateway's webhook, with the order it's for
+let payment = order.mark_paid(Payment::new("stripe", intent_id, order.total)).await?;
+if !payment.applied {
+    // It came late: refund it through Stripe
+}
+# Ok(()) }
 ```
 
 - The package records payments; your app takes them, its own way. The amount must be the total:
   `AmountMismatch` otherwise.
-- A webhook sent twice records one payment: `(gateway, reference)` is unique in the shop.
-- Paid, the order sells its stock holds and redeems its codes, in the same transaction, and
-  `OrderPaid` goes out.
-- A payment for an order that's cancelled or expired is recorded, marked not applied, and fires
+- A webhook sent twice records one payment, and returns it: `(gateway, reference)` is unique in
+  the shop.
+- Paid, the order stops waiting to expire, sells its stock holds and redeems its codes, in the
+  same transaction, and `OrderPaid` goes out. A hold that ran out first fails the payment with
+  laravel-inventory's `HoldExpired`, and nothing is recorded.
+- A payment that comes late, for an order that's cancelled, expired, past its `expires_at`, or
+  paid already by another payment, is recorded whatever its amount, marked not applied, and fires
   `LatePaymentReceived`. Nothing else changes and nothing is refunded: refund it through your
   gateway.
 
 ## Ship it
 
-*(step 3)*
-
-```rust,ignore
-order.fulfil().line(shirts.id, 1).await?;    // partial
-order.fulfil().all().await?;                 // fulfilled, with fulfilled_at
+```rust,no_run
+# use laravel_orders::prelude::*;
+# async fn example(mut order: Order, shirts: i64) -> laravel::Result<()> {
+order.fulfil().line(shirts, 1).await?;      // partial
+order.fulfil().all().await?;                // fulfilled, with fulfilled_at
+# Ok(()) }
 ```
 
-Only a paid order ships (`NotPaid`), and a line can't ship more than was ordered and not refunded.
-`OrderFulfilled` names the lines and quantities that shipped.
+Only a paid or partly refunded order ships: `NotPaid` otherwise, `Cancelled` once cancelled. A
+line can't ship more than was ordered and not refunded, less what's shipped: `Invalid`, "Only 1 of
+Shirt can ship.", and nothing in the call ships. `OrderFulfilled` names the lines and quantities
+that shipped.
 
 ## Refund
 
