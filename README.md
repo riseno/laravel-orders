@@ -1,3 +1,388 @@
 # laravel-orders
 
-Orders, order lines and refunds for Laravel Rust apps.
+Orders for [Laravel Rust](https://github.com/laravel/rust-framework): a cart checked out once
+becomes an order with its lines and totals kept as they were, then paid, shipped, cancelled and
+refunded through one state machine that's safe on any number of servers, with the stock, codes and
+shipping of the shop's other packages.
+
+**Pass 1 is being built.** Placing an order from your own lines, its number, how long it waits for
+payment, its history, the outbox and the organization guard work now. The calls marked *(step 2)*,
+*(step 3)* or *(step 4)* are designed here and land in the next steps; their examples aren't
+compiled until they do.
+
+## At a glance
+
+```toml
+laravel-orders = "0.1"   # features: cart, inventory, discount, shipping, organization
+```
+
+```rust,ignore
+providers.add(OrdersServiceProvider::new());                    // src/app.rs; then `laravel migrate`
+
+// From laravel-cart's checkout, in its transaction: the cart's holds, codes and shipping move over (step 2)
+let order = cart.checkout(async |checkout: Checkout| Order::place(checkout).await).await?;
+// Or from your own lines
+let order = Order::place(NewOrder::new().customer(user.id).line(NewLine::new("Shirt", price).quantity(2))).await?;
+println!("{}: {} to pay", order.number, order.total);          // "#1001", waiting 30 minutes for payment
+
+let order = Order::find_for(user.id, id).await?;                // an id from a request: theirs, else NotFound (step 2)
+order.mark_paid(Payment::new("stripe", "pi_3N4x", order.total)).await?;   // what your gateway took, once (step 3)
+order.fulfil().line(line_id, 1).await?;                         // or .all() (step 3)
+order.refund("re_3N4x").line(line_id, 1).restock().await?;      // or .amount(m), .all() (step 4)
+order.cancel().because("Customer asked").await?;                // releases its stock and codes (step 4)
+
+for change in order.history().await? {                          // placed, paid, shipped, refunded, cancelled
+    println!("{}: {:?}", change.created_at, change.action);
+}
+// OrderPlaced, OrderPaid, OrderFulfilled, OrderRefunded, OrderCancelled: Laravel events, through an outbox
+```
+
+Every type, method, error, setting and table is in the [reference](docs/api.md).
+
+## Contents
+
+- [Install](#install)
+- [Place an order](#place-an-order)
+- [Order numbers](#order-numbers)
+- [Waiting for payment](#waiting-for-payment)
+- [Find an order](#find-an-order) *(step 2)*
+- [Record a payment](#record-a-payment) *(step 3)*
+- [Ship it](#ship-it) *(step 3)*
+- [Refund](#refund) *(step 4)*
+- [Cancel](#cancel) *(step 4)*
+- [History and events](#history-and-events)
+- [When a call is refused](#when-a-call-is-refused)
+- [Test your app](#test-your-app)
+- [Organizations](#organizations)
+- [What the owner decided](#what-the-owner-decided)
+- [Limits](#limits)
+- [Many servers at once](#many-servers-at-once)
+- [Testing the crate](#testing-the-crate)
+
+## Install
+
+```toml
+[dependencies]
+laravel-orders = "0.1"
+# from a cart, with its stock, codes, shipping or shops: features = ["cart", "inventory", "discount", "shipping", "organization"]
+laravel-currency = "0.1"               # Money
+```
+
+```rust,no_run
+# use laravel::Application;
+# use laravel_orders::prelude::*;
+// src/app.rs
+Application::configure().with_providers(|providers| {
+    providers.add(OrdersServiceProvider::new());
+});
+```
+
+Then `laravel migrate`: the package keeps nine tables, `orders`, `order_lines`, `order_history`,
+`order_payments`, `order_refunds`, `order_refund_lines`, `order_numbers`, `orders_outbox` and
+`orders_inbox`. It needs Laravel Rust 0.3 with a database (SQLite, PostgreSQL or MySQL). With a
+feature, register its package's provider before the orders': laravel-cart's, laravel-inventory's,
+laravel-discount's or laravel-shipping-calculator's, as their READMEs say.
+
+## Place an order
+
+```rust,no_run
+use laravel_orders::prelude::*;
+
+# async fn example() -> laravel::Result<()> {
+let usd = |amount: &str| Money::of(amount, "USD");
+let home = Address::new("GB").name("Ada Lovelace").line1("10 Downing St").city("London").postcode("SW1A 2AA");
+let order = Order::place(
+    NewOrder::new()
+        .customer(42)                                   // your user's id; none for a guest
+        .email("ada@example.com")
+        .line(NewLine::new("Shirt", usd("19.00")?).quantity(2).sku("SHIRT-M").option("size", "M"))
+        .line(NewLine::new("Mug", usd("8.50")?).buyable("products", 7).discount(usd("1.00")?))
+        .shipping(ShippingMethod::new("Standard", usd("4.00")?).carrier("Royal Mail"))
+        .ship_to(home.clone())
+        .bill_to(home),
+)
+.await?;
+assert_eq!(order.total, usd("49.50")?);                 // 46.50 of lines, less 1.00, plus 4.00
+# Ok(()) }
+```
+
+- Each line keeps its title, SKU, options, unit price, quantity, discount, and the buyable's kind
+  and id, so an order reads without the catalogue and doesn't change when the catalogue does.
+- The order, its lines, its number, a `Placed` history row and `OrderPlaced` are written in one
+  transaction: an order is placed whole or not at all.
+- An order has 1 to 250 lines, all in one currency; a line has 1 to 1,000,000,000 units, up to 20
+  options, and a discount up to its subtotal. Anything else is refused with `Invalid`, and its
+  customer message says what's wrong.
+- Totals: subtotal is each unit price times its quantity, discount the lines' discounts, total
+  the subtotal less the discount, plus shipping. There's no tax yet; see [Limits](#limits).
+
+From a cart, *(step 2)*, with the `cart` feature: `Order::place(checkout)` inside
+`cart.checkout(..)`, which is its transaction, so the cart closes and the order is placed
+together, once. The order takes over the cart's stock holds (`inventory`), reserves its codes
+(`discount`), and confirms its shipping option (`shipping`), each for as long as it waits for
+payment. A cart becomes one order: `(organization_id, cart_id)` is unique.
+
+## Order numbers
+
+```text
+ORDERS_NUMBER_FORMAT=sequential   # #1001, #1002, ..: the default, per shop, with no gaps
+ORDERS_NUMBER_PREFIX="#"          # the format's by default
+ORDERS_NUMBER_START=1001
+ORDERS_NUMBER_FORMAT=random       # ORD-7KQ2M9XA: says nothing about how many orders a shop takes
+ORDERS_NUMBER_FORMAT=dated        # 2026-000001: from 1 each year
+```
+
+```rust,no_run
+# use laravel_orders::prelude::*;
+// Or your own, given the shop's next sequential number and the year
+OrdersServiceProvider::new().numbers(|n| format!("WEB-{}-{:05}", n.year, n.sequence));
+```
+
+A number is unique in its shop on any number of servers. Sequential and dated numbers have no
+gaps: an order that isn't placed gives its number back. A number of your own that another order
+has, or that's empty or over 64 characters, is refused with `Config`, and nothing is placed.
+
+## Waiting for payment
+
+```rust,no_run
+# use laravel_orders::prelude::*;
+# async fn example(order: NewOrder, other: NewOrder) -> laravel::Result<()> {
+let order = Order::place(order).pay_within(2.hours()).await?;   // in place of ORDERS_PAY_WITHIN_MINUTES
+let invoice = Order::place(other).never_expires().await?;       // paid by bank transfer, whenever
+# Ok(()) }
+```
+
+An unpaid order expires `ORDERS_PAY_WITHIN_MINUTES` after it's placed: 30 by default, under 30
+days, and 0 never. `expires_at` is the database's clock plus the time, so every server agrees.
+
+*(step 4)* `orders:expire` runs every minute on its own, and cancels each unpaid order past its
+`expires_at`, releasing its stock holds and code reservations; on any number of servers each
+order expires once. It needs the scheduler's cron entry:
+
+```text
+* * * * * cd /path/to/your-app && ./your-app schedule:run >> /dev/null 2>&1
+```
+
+## Find an order
+
+*(step 2)*
+
+```rust,ignore
+let order = Order::find_for(user.id, id).await?;            // the customer's, else Err(NotFound)
+let order = Order::find_by_number("#1001").await?;          // the shop's, for its staff
+```
+
+An id from a request reaches only that customer's order in that shop. Another customer's order is
+"not found", not "forbidden", so ids can't be probed. `OrderPolicy` says the same for
+`authorize`.
+
+## Record a payment
+
+*(step 3)*
+
+```rust,ignore
+// In your gateway's webhook
+let mut order = Order::find_by_number(&intent.metadata["order"]).await?;
+order.mark_paid(Payment::new("stripe", &intent.id, order.total)).await?;
+```
+
+- The package records payments; your app takes them, its own way. The amount must be the total:
+  `AmountMismatch` otherwise.
+- A webhook sent twice records one payment: `(gateway, reference)` is unique in the shop.
+- Paid, the order sells its stock holds and redeems its codes, in the same transaction, and
+  `OrderPaid` goes out.
+- A payment for an order that's cancelled or expired is recorded, marked not applied, and fires
+  `LatePaymentReceived`. Nothing else changes and nothing is refunded: refund it through your
+  gateway.
+
+## Ship it
+
+*(step 3)*
+
+```rust,ignore
+order.fulfil().line(shirts.id, 1).await?;    // partial
+order.fulfil().all().await?;                 // fulfilled, with fulfilled_at
+```
+
+Only a paid order ships (`NotPaid`), and a line can't ship more than was ordered and not refunded.
+`OrderFulfilled` names the lines and quantities that shipped.
+
+## Refund
+
+*(step 4)*
+
+```rust,ignore
+order.refund("re_3N4x").line(mug.id, 1).restock().because("Arrived broken").await?;
+order.refund("re_5K2p").amount(Money::of("5.00", "USD")?).await?;   // goodwill, not tied to lines
+order.refund("re_9Q7z").all().await?;                               // all that's left
+```
+
+- Record the refund your gateway made, by its reference: the same reference twice records one.
+- A refund is never more than what's left of what was paid (`RefundTooLarge`), on any number of
+  servers.
+- By lines, each unit refunds its share of the line's total, so a line refunded one unit at a time
+  adds up to exactly its total.
+- Stock goes back only with `.restock()`: without it the goods may not have come back.
+- Partly refunded, then refunded, with `refunded_at`; `OrderRefunded` goes out.
+
+## Cancel
+
+*(step 4)*
+
+```rust,ignore
+order.cancel().because("Customer asked").await?;     // unpaid: releases its holds and codes
+order.cancel().refund("re_3N4x").await?;             // paid: a full refund, every line restocked
+```
+
+An order can be cancelled until any of its lines ships; then it's `NotCancellable`, which says to
+refund the lines instead. `OrderCancelled` goes out.
+
+## History and events
+
+```rust,no_run
+# use laravel_orders::prelude::*;
+# async fn example(order: Order) -> laravel::Result<()> {
+for change in order.history().await? {
+    println!("{}: {:?}, now {:?}", change.created_at, change.action, change.payment_status);
+}
+# Ok(()) }
+```
+
+```rust,no_run
+use laravel::event::{Event, listener};
+use laravel_orders::{Inbox, OrderPlaced};
+
+#[listener(queued)]
+async fn thank(placed: Event<OrderPlaced>) -> laravel::Result<()> {
+    Inbox::once("thank-you-email", &placed.id, async || {
+        // Email the customer about placed.number...
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+```
+
+- Each change writes its history row and its event in the transaction that made it, so a
+  rolled-back change records neither.
+- Events are `OrderPlaced`, `OrderPaid`, `OrderFulfilled`, `OrderRefunded`, `OrderCancelled` and
+  `LatePaymentReceived`, each with the order's id, organization and number. They're published
+  from the outbox by a one-second tick that `serve` runs on every server.
+- Delivery is **at least once**: a listener that mustn't run twice wraps its work in
+  `Inbox::once(consumer, event.id, ..)`, as above.
+
+## When a call is refused
+
+```rust,no_run
+# use laravel_orders::prelude::*;
+# async fn example(order: NewOrder) -> laravel::Result<()> {
+match Order::place(order).await {
+    Ok(order) => { /* take the payment */ }
+    Err(error) if error.is_invalid_argument() => { /* show the customer why */ }
+    Err(error) => return Err(error),
+}
+# Ok(()) }
+```
+
+- A refusal is a `laravel::Error` carrying the package's `Error`. The `OrderError` checks are in
+  the prelude, `is_order_not_found`, `is_not_paid`, `is_refund_too_large` and the rest, and share
+  no name with the sibling packages' checks. `Error::from_laravel(&error)` gives the `Error`, for
+  its fields.
+- Returned from a handler, a refusal answers 404 (not the customer's), 409 (the order's status
+  doesn't allow it) or 422 (a payment, refund or argument), and a JSON request gets the customer's
+  message, the code and the fields; the developer's message, which says what to do, is logged at
+  `debug`. A 500, a setting to fix, is left to the framework.
+
+```json
+{"message": "That's more than can be refunded on this order.", "error": "refund_too_large", "refundable": {"amount": 1900, "currency": "USD"}}
+```
+
+The [reference](docs/api.md#errors) has every error, and what to do about it.
+
+## Test your app
+
+```rust,no_run
+# use laravel_orders::prelude::*;
+# async fn example(order: NewOrder) -> laravel::Result<()> {
+let order = Order::place(order).await?;
+order
+    .assert_total(Money::of("38.00", "USD")?)
+    .assert_payment(PaymentStatus::Pending)
+    .assert_fulfilment(FulfilmentStatus::Unfulfilled)
+    .assert_history(&[OrderAction::Placed])
+    .await;
+# Ok(()) }
+```
+
+The assertions read the order as it is in memory, after the call that changed it, and panic with
+what they found: its number, statuses, total and lines.
+
+## Organizations
+
+With the `organization` feature, each laravel-organization organization, a shop, has orders of
+its own, numbered from its own `#1001`, and an order id from another shop reaches nothing.
+
+```rust,no_run
+# #[cfg(feature = "organization")]
+# mod example {
+# use laravel_orders::prelude::*;
+use laravel_organization::{BelongsToTenant, Organization};
+
+# async fn example(shop: Organization, order: NewOrder) -> laravel::Result<()> {
+let order = shop.execute(|| Order::place(order)).await?;    // in a job or a command
+// The shop's own reads go through laravel-organization's scope
+let unpaid = Order::scoped().filter(Order::payment_status.eq(PaymentStatus::Pending)).count().await?;
+# Ok(()) }
+# }
+```
+
+- An order belongs to the organization current when it was placed; outside any it's 0, as without
+  the feature, so turning it on needs no migration.
+- The package's calls find the current organization's orders alone. laravel-organization refuses
+  an app's own read without its scope: read orders with `Order::scoped()`.
+
+## What the owner decided
+
+1. **Payment is recorded, not taken.** `order.mark_paid(Payment::new(..))`, and refunds recorded
+   the same way, both idempotent. No gateway, fake gateway, pending refund or retry. A late
+   payment is recorded and fires `LatePaymentReceived`; nothing is refunded automatically.
+2. **Stock goes back only with `.restock()`.** Cancelling a paid order that hasn't shipped records
+   a full refund and restocks its lines, which never left.
+3. **Expiry is configurable**: `ORDERS_PAY_WITHIN_MINUTES`, 30 by default, 0 for never; per order
+   `.pay_within(2.hours())` or `.never_expires()`. `orders:expire` is safe on any number of
+   servers.
+4. **The number is configurable**: sequential per shop (the default, `#1001`, with its prefix and
+   start, and no gaps), random (`ORD-7KQ2M9XA`), dated (`2026-000001`), or your own with
+   `.numbers(|n| ..)`. A number is unique in its shop.
+5. **A partly shipped order can't be cancelled**: `NotCancellable`, which says to refund the lines
+   instead.
+
+## Limits
+
+- **No tax.** It would be an `Order.tax` beside `shipping`, with a tax per line; the reference says
+  [where](docs/api.md#not-in-pass-1).
+- **No returns, exchanges, invoices or order editing** in pass 1; the reference says what each
+  needs.
+- **The package doesn't take money.** It records what your gateway took and refunded.
+- **An order is a snapshot**: another server's change shows in it after your next change to it, or
+  the next read.
+
+## Many servers at once
+
+- Each change to an order is one transaction whose first statement updates the order's row by its
+  id and shop, which locks it, then reads it again: two servers paying or refunding one order take
+  turns, and the second sees the first's work, so nothing is paid or refunded twice.
+- Sequential and dated numbers come from a counter row per shop (and year), locked until the order
+  commits, so they're unique and have no gaps.
+- `tests/foundation.rs` places twelve orders on three servers at once, on SQLite, PostgreSQL and
+  MySQL, and they're `#1001` to `#1012`.
+
+## Testing the crate
+
+`cargo test --all-features --features laravel/database-sqlite` runs everything on SQLite.
+[docs/api.md](docs/api.md#testing-the-crate) says how to run it on PostgreSQL and MySQL, as CI
+does.
+
+## License
+
+MIT.

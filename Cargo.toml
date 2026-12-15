@@ -1,0 +1,54 @@
+[package]
+name = "laravel-orders"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Orders for Laravel Rust: a cart checked out once becomes an order with its lines and totals kept, then paid, fulfilled, cancelled and refunded through one state machine that's safe on any number of servers, with stock, codes and shipping from the shop's other packages."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-orders"
+homepage = "https://packages.atomesh.io/packages/laravel-orders"
+keywords = ["laravel", "orders", "ecommerce", "checkout", "refunds"]
+categories = ["web-programming", "database"]
+exclude = [".env", "*.sqlite*"]
+publish = false
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["cart", "inventory", "discount", "shipping", "organization", "laravel/database-sqlite"]
+
+[features]
+default = []
+# laravel-cart's checkout becomes an order: `Order::place(checkout)`.
+cart = ["dep:laravel-cart"]
+# An order takes over its cart's stock holds, sells them when it's paid, and restocks a refund.
+inventory = ["dep:laravel-inventory", "laravel-cart?/inventory"]
+# An order takes over its cart's discount codes, and redeems them when it's paid.
+discount = ["dep:laravel-discount", "laravel-cart?/discount"]
+# An order confirms its cart's shipping option, and keeps it.
+shipping = ["dep:laravel-shipping-calculator", "laravel-cart?/shipping"]
+# Each laravel-organization `Organization` has orders of its own, numbered from its own start.
+organization = [
+    "dep:laravel-organization",
+    "laravel-cart?/organization",
+    "laravel-inventory?/organization",
+    "laravel-discount?/organization",
+    "laravel-shipping-calculator?/organization",
+]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+laravel-cart = { version = "0.1", optional = true }
+laravel-currency = "0.1"
+laravel-discount = { version = "0.1", optional = true }
+laravel-inventory = { version = "0.1", optional = true }
+laravel-organization = { version = "0.2", optional = true }
+laravel-shipping-calculator = { version = "0.1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
