@@ -19,9 +19,9 @@ laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 pub(crate) const MOST_PAY_MINUTES: u64 = 43_199;
 
 /// Registers orders: the `orders` and `order_*` migrations, the outbox publisher every second,
-/// and the numbers of [`numbers`](Self::numbers); and renders the package's refusals as JSON for
-/// a request that expects it. Booting fails, with an error that names what to fix, for a
-/// setting out of range.
+/// `orders:expire` every minute, and the numbers of [`numbers`](Self::numbers); and renders the
+/// package's refusals as JSON for a request that expects it. Booting fails, with an error that
+/// names what to fix, for a setting out of range.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -102,6 +102,7 @@ impl ServiceProvider for OrdersServiceProvider {
         app.ticks()
             .every(1.second(), async || Outbox::publish().await.map(drop))
             .name("orders:outbox");
+        crate::console::register(app);
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

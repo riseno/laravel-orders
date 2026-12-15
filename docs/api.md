@@ -3,7 +3,7 @@
 The [README](../README.md) is the guide; this is the lookup. Every item here has a doc comment with
 an example: `cargo doc --open --all-features --features laravel/database-sqlite`.
 
-Pass 1 is being built: an item marked *(step 2)*, *(step 3)* or *(step 4)* is designed, with this
+Pass 1 is being built: an item marked *(step 2)* or *(step 3)* is designed, with this
 signature, and lands in that step.
 
 - [The prelude](#the-prelude)
@@ -16,8 +16,8 @@ signature, and lands in that step.
 - [Finding](#finding)
 - [Payments](#payments)
 - [Fulfilment](#fulfilment)
-- [Refunds](#refunds) *(step 4)*
-- [Cancelling and expiry](#cancelling-and-expiry) *(step 4)*
+- [Refunds](#refunds)
+- [Cancelling and expiry](#cancelling-and-expiry)
 - [Events](#events)
 - [Organizations](#organizations) (`organization`)
 - [Testing your app](#testing-your-app)
@@ -58,7 +58,7 @@ OrdersServiceProvider::new()                     // migrations, the error render
 - A call without the provider is refused with `Config`: "OrdersServiceProvider isn't registered:
   add providers.add(OrdersServiceProvider::new()) to the application".
 - The outbox tick, `orders:outbox`, runs every second in `serve` on every server.
-- *(step 4)* `orders:expire` is scheduled every minute, so the app needs the scheduler's cron entry.
+- `orders:expire` is scheduled every minute, so the app needs the scheduler's cron entry.
 
 ## Settings
 
@@ -159,7 +159,7 @@ order.is_cancelled() -> bool                     // cancelled, or expired
 order.is_expired() -> bool
 order.history().await -> Vec<OrderHistory>       // oldest first
 order.payments().await -> Vec<OrderPayment>      // oldest first, late ones too
-order.refunds().await -> Vec<OrderRefund>        // (step 4)
+order.refunds().await -> Vec<OrderRefund>        // oldest first
 ```
 
 `OrderHistory`, on `order_history`: `id`, `order_id`, `organization_id`, `action: OrderAction`
@@ -264,9 +264,7 @@ that shipped this time. Servers shipping the last unit at once ship it once.
 
 ## Refunds
 
-*(step 4)*
-
-```rust,ignore
+```text
 order.refund(reference) -> PendingRefund
     .line(line: i64, quantity: i64)              // what those units cost; repeatable
     .amount(Money)                               // or an amount, not tied to lines
@@ -295,9 +293,7 @@ order.refund(reference) -> PendingRefund
 
 ## Cancelling and expiry
 
-*(step 4)*
-
-```rust,ignore
+```text
 order.cancel() -> PendingCancel
     .because(reason)
     .refund(reference)                           // a paid order's: its refund, recorded in full
@@ -328,8 +324,8 @@ deduplicate on `id` with `Inbox::once`. Each has `id` (a ULID, the same on every
 | `OrderPaid` | `gateway`, `reference`, `amount` | `mark_paid` |
 | `LatePaymentReceived` | `gateway`, `reference`, `amount` | `mark_paid` on a cancelled, expired or paid order, or one past `expires_at` |
 | `OrderFulfilled` | `lines: Vec<(i64, i64)>` (line, quantity), `fulfilled` | `fulfil` |
-| `OrderRefunded` | `refund_id`, `amount`, `restocked` | `refund`, `cancel` *(step 4)* |
-| `OrderCancelled` | `expired`, `reason` | `cancel`, `orders:expire` *(step 4)* |
+| `OrderRefunded` | `refund_id`, `amount`, `restocked` | `refund`, `cancel` |
+| `OrderCancelled` | `expired`, `reason` | `cancel`, `orders:expire` |
 
 ```rust,ignore
 Outbox::publish().await -> u64                   // the tick's work: publish what's waiting
@@ -463,6 +459,8 @@ Each is left out on purpose; here's where it would go.
 | Waiting for payment | under 30 days | `Invalid`: "This order can't wait that long for payment." |
 | A number of your own | 1 to 64 characters, the shop's alone | `Config` |
 | A payment's gateway, reference | 1 to 64, 1 to 191 characters | `Invalid`: "That payment can't be recorded." |
+| A refund's reference | 1 to 191 characters | `Invalid`: "A refund needs its reference from the payment gateway." |
+| A refund's or a cancel's reason | up to 255 characters | `Invalid`: "A reason can have up to 255 characters." |
 | Tries of a transaction | 5 | the database's error |
 
 ## Testing the crate

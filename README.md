@@ -6,9 +6,9 @@ refunded through one state machine that's safe on any number of servers, with th
 shipping of the shop's other packages.
 
 **Pass 1 is being built.** Placing an order from your own lines, its number, how long it waits for
-payment, its history, the outbox and the organization guard work now. The calls marked *(step 2)*,
-*(step 3)* or *(step 4)* are designed here and land in the next steps; their examples aren't
-compiled until they do.
+payment, refunding, cancelling and expiring it, its history, the outbox and the organization guard
+work now. The calls marked *(step 2)* or *(step 3)* are designed here and land in the next steps;
+their examples aren't compiled until they do.
 
 ## At a glance
 
@@ -28,8 +28,8 @@ println!("{}: {} to pay", order.number, order.total);          // "#1001", waiti
 let order = Order::find_for(user.id, id).await?;                // an id from a request: theirs, else NotFound
 order.mark_paid(Payment::new("stripe", "pi_3N4x", order.total)).await?;   // what your gateway took, once
 order.fulfil().line(line_id, 1).await?;                         // or .all()
-order.refund("re_3N4x").line(line_id, 1).restock().await?;      // or .amount(m), .all() (step 4)
-order.cancel().because("Customer asked").await?;                // releases its stock and codes (step 4)
+order.refund("re_3N4x").line(line_id, 1).restock().await?;      // or .amount(m), .all()
+order.cancel().because("Customer asked").await?;                // releases its stock and codes
 
 for change in order.history().await? {                          // placed, paid, shipped, refunded, cancelled
     println!("{}: {:?}", change.created_at, change.action);
@@ -48,8 +48,8 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 - [Find an order](#find-an-order)
 - [Record a payment](#record-a-payment)
 - [Ship it](#ship-it)
-- [Refund](#refund) *(step 4)*
-- [Cancel](#cancel) *(step 4)*
+- [Refund](#refund)
+- [Cancel](#cancel)
 - [History and events](#history-and-events)
 - [When a call is refused](#when-a-call-is-refused)
 - [Test your app](#test-your-app)
@@ -176,7 +176,7 @@ let invoice = Order::place(other).never_expires().await?;       // paid by bank 
 An unpaid order expires `ORDERS_PAY_WITHIN_MINUTES` after it's placed: 30 by default, under 30
 days, and 0 never. `expires_at` is the database's clock plus the time, so every server agrees.
 
-*(step 4)* `orders:expire` runs every minute on its own, and cancels each unpaid order past its
+`orders:expire` runs every minute on its own, and cancels each unpaid order past its
 `expires_at`, releasing its stock holds and code reservations; on any number of servers each
 order expires once. It needs the scheduler's cron entry:
 
@@ -244,12 +244,13 @@ that shipped.
 
 ## Refund
 
-*(step 4)*
-
-```rust,ignore
+```rust,no_run
+# use laravel_orders::prelude::*;
+# async fn example(mut order: Order, mug: OrderLine) -> laravel::Result<()> {
 order.refund("re_3N4x").line(mug.id, 1).restock().because("Arrived broken").await?;
 order.refund("re_5K2p").amount(Money::of("5.00", "USD")?).await?;   // goodwill, not tied to lines
 order.refund("re_9Q7z").all().await?;                               // all that's left
+# Ok(()) }
 ```
 
 - Record the refund your gateway made, by its reference: the same reference twice records one.
@@ -262,11 +263,12 @@ order.refund("re_9Q7z").all().await?;                               // all that'
 
 ## Cancel
 
-*(step 4)*
-
-```rust,ignore
+```rust,no_run
+# use laravel_orders::prelude::*;
+# async fn example(mut order: Order) -> laravel::Result<()> {
 order.cancel().because("Customer asked").await?;     // unpaid: releases its holds and codes
 order.cancel().refund("re_3N4x").await?;             // paid: a full refund, every line restocked
+# Ok(()) }
 ```
 
 An order can be cancelled until any of its lines ships; then it's `NotCancellable`, which says to

@@ -5,4 +5,5 @@ mod payment;
 mod refund;
 
 pub use payment::{OrderPayment, Payment};
-pub use refund::{OrderRefund, OrderRefundLine};
+pub use refund::{OrderRefund, OrderRefundLine, PendingRefund};
+pub(crate) use refund::{Refund, reason_fits};
