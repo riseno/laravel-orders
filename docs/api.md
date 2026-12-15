@@ -13,7 +13,7 @@ signature, and lands in that step.
 - [Orders](#orders)
 - [Lines](#lines)
 - [Numbers](#numbers)
-- [Finding](#finding) *(step 2)*
+- [Finding](#finding)
 - [Payments](#payments) *(step 3)*
 - [Fulfilment](#fulfilment) *(step 3)*
 - [Refunds](#refunds) *(step 4)*
@@ -92,7 +92,7 @@ NewOrder::new()
     .line(NewLine)                               // 1 to 250, all in one currency
     .shipping(ShippingMethod)                    // its price is the order's shipping
     .ship_to(Address)  .bill_to(Address)
-impl From<Checkout> for NewOrder                 // `cart` (step 2)
+impl From<Checkout> for NewOrder                 // `cart`
 
 NewLine::new(title, unit_price: Money)
     .quantity(n)                                 // 1 by default
@@ -112,15 +112,21 @@ Address::new(country) .name(..) .company(..) .line1(..) .line2(..) .city(..) .re
   a `Placed` history row and `OrderPlaced` in the outbox. A refusal writes none of them.
 - **Expiry**: `expires_at` is the database's clock plus the time, so every server agrees. `None`
   when the order never expires.
-- *(step 2)* **From a checkout**: `Order::place(checkout)` inside `cart.checkout(..)`, which is
-  its transaction, so the closed cart and the order commit together. The lines are the cart's,
-  with laravel-discount's `Pricing` spread on them by `pricing.lines`; `cart_id` is kept, and
-  `(organization_id, cart_id)` is unique, so a cart becomes one order on any number of servers. In
-  the same transaction the order takes the cart's holds (`inventory`,
-  `checkout.cart.transfer_holds_to(&order)`), reserves its codes (`discount`,
-  `order.reserve_discounts(&pricing)`), and confirms its option (`shipping`,
-  `Shipping::confirm(&shipment, &option)`, kept as the `ShippingMethod`), each for the time it
-  waits for payment plus a minute, or 30 days if it never expires.
+- **From a checkout**: `Order::place(checkout)` inside `cart.checkout(..)`, which is its
+  transaction, so the closed cart and the order commit together, and an error after placing rolls
+  both back with the cart open. The lines are the cart's, each with the discount laravel-discount's
+  `pricing.lines` gives it (the largest remainder, the earlier line on a tie), so the order comes
+  to the checkout's total. `cart_id` is kept, and `(organization_id, cart_id)` is unique, so a
+  cart becomes one order on any number of servers; a second from one checkout is `Invalid`.
+- In the same transaction the order confirms its option first (`shipping`,
+  `Shipping::confirm(&shipment, &option)`, kept as the `ShippingMethod`; one that's repriced or
+  gone is laravel-shipping-calculator's error), then takes the cart's holds (`inventory`,
+  `checkout.cart.transfer_holds_to(&order)`) and reserves its codes (`discount`,
+  `order.reserve_discounts(&pricing)`), for the time it waits for payment plus a minute, or 30
+  days if it never expires. A sibling whose provider isn't registered is skipped.
+- A checkout with a discount or shipping that laravel-orders' features leave out, as when
+  laravel-cart's `discount` is on and laravel-orders' isn't, is `Config`, naming the feature to
+  enable.
 
 ## Orders
 
@@ -203,8 +209,6 @@ bought:
   `Config` otherwise, and places nothing.
 
 ## Finding
-
-*(step 2)*
 
 ```rust,ignore
 Order::find_for(customer: impl Display, id: i64) -> Order   // the customer's in this shop, else Err(NotFound)

@@ -2,6 +2,7 @@
 
 mod address;
 pub(crate) mod clock;
+mod find;
 mod history;
 mod line;
 mod new_order;

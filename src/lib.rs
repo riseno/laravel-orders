@@ -23,6 +23,7 @@ pub use events::{
 };
 pub use models::*;
 pub use payments::*;
+pub use policies::OrderPolicy;
 pub use service_provider::{NumberFormat, OrdersConfig, OrdersServiceProvider};
 
 /// What most code needs: `use laravel_orders::prelude::*;`, with laravel-currency's `Money` and

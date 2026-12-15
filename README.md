@@ -19,13 +19,13 @@ laravel-orders = "0.1"   # features: cart, inventory, discount, shipping, organi
 ```rust,ignore
 providers.add(OrdersServiceProvider::new());                    // src/app.rs; then `laravel migrate`
 
-// From laravel-cart's checkout, in its transaction: the cart's holds, codes and shipping move over (step 2)
+// From laravel-cart's checkout, in its transaction: the cart's holds, codes and shipping move over
 let order = cart.checkout(async |checkout: Checkout| Order::place(checkout).await).await?;
 // Or from your own lines
 let order = Order::place(NewOrder::new().customer(user.id).line(NewLine::new("Shirt", price).quantity(2))).await?;
 println!("{}: {} to pay", order.number, order.total);          // "#1001", waiting 30 minutes for payment
 
-let order = Order::find_for(user.id, id).await?;                // an id from a request: theirs, else NotFound (step 2)
+let order = Order::find_for(user.id, id).await?;                // an id from a request: theirs, else NotFound
 order.mark_paid(Payment::new("stripe", "pi_3N4x", order.total)).await?;   // what your gateway took, once (step 3)
 order.fulfil().line(line_id, 1).await?;                         // or .all() (step 3)
 order.refund("re_3N4x").line(line_id, 1).restock().await?;      // or .amount(m), .all() (step 4)
@@ -45,7 +45,7 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 - [Place an order](#place-an-order)
 - [Order numbers](#order-numbers)
 - [Waiting for payment](#waiting-for-payment)
-- [Find an order](#find-an-order) *(step 2)*
+- [Find an order](#find-an-order)
 - [Record a payment](#record-a-payment) *(step 3)*
 - [Ship it](#ship-it) *(step 3)*
 - [Refund](#refund) *(step 4)*
@@ -116,11 +116,32 @@ assert_eq!(order.total, usd("49.50")?);                 // 46.50 of lines, less 
 - Totals: subtotal is each unit price times its quantity, discount the lines' discounts, total
   the subtotal less the discount, plus shipping. There's no tax yet; see [Limits](#limits).
 
-From a cart, *(step 2)*, with the `cart` feature: `Order::place(checkout)` inside
-`cart.checkout(..)`, which is its transaction, so the cart closes and the order is placed
-together, once. The order takes over the cart's stock holds (`inventory`), reserves its codes
-(`discount`), and confirms its shipping option (`shipping`), each for as long as it waits for
-payment. A cart becomes one order: `(organization_id, cart_id)` is unique.
+From a cart, with the `cart` feature: `Order::place(checkout)` inside `cart.checkout(..)`, which
+is its transaction, so the cart closes and the order is placed together, once.
+
+```rust,no_run
+# #[cfg(feature = "cart")]
+# mod example {
+use laravel_cart::{Cart, Checkout};
+use laravel_orders::prelude::*;
+
+# async fn example() -> laravel::Result<()> {
+let mut cart = Cart::for_user(42).await?;
+let order = cart.checkout(async |checkout: Checkout| Order::place(checkout).await).await?;
+# Ok(()) }
+# }
+```
+
+- Each line keeps the cart line's title, SKU, options, unit price, quantity and buyable, and with
+  `discount`, what the codes took off it, so the order comes to the checkout's total.
+- The order takes over the cart's stock holds (`inventory`) and reserves its codes (`discount`)
+  for as long as it waits for payment plus a minute, or 30 days if it never expires. With
+  `shipping`, it confirms the chosen option first: one that's gone or repriced is
+  laravel-shipping-calculator's error, and rolls the checkout back with the cart open.
+- A cart becomes one order: placing a second from one checkout is refused with `Invalid`.
+- Turn on laravel-orders' feature for each of laravel-cart's: a checkout with a discount or
+  shipping that laravel-orders' features leave out is refused with `Config`, which names the
+  feature to enable, rather than charging more than the cart said.
 
 ## Order numbers
 
@@ -165,11 +186,16 @@ order expires once. It needs the scheduler's cron entry:
 
 ## Find an order
 
-*(step 2)*
+```rust,no_run
+# use laravel::auth::{Authenticatable, Authorizable};
+# use laravel_orders::prelude::*;
+use laravel_orders::OrderPolicy;
 
-```rust,ignore
-let order = Order::find_for(user.id, id).await?;            // the customer's, else Err(NotFound)
+# async fn example(user: impl Authenticatable<Id = i64>, id: i64) -> laravel::Result<()> {
+let order = Order::find_for(user.auth_id(), id).await?;    // the customer's, else Err(NotFound)
 let order = Order::find_by_number("#1001").await?;          // the shop's, for its staff
+user.authorize(OrderPolicy::view, &order).await?;           // a 404 unless it's theirs
+# Ok(()) }
 ```
 
 An id from a request reaches only that customer's order in that shop. Another customer's order is

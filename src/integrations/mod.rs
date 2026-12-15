@@ -1,12 +1,18 @@
 //! What the package takes from sibling packages: laravel-organization's current organization;
-//! with `inventory`, laravel-inventory's stock holds, which an order takes over from its cart; and
-//! with `discount`, laravel-discount's code reservations, the same way.
+//! with `cart`, laravel-cart's checkout, which an order is placed from; with `inventory`,
+//! laravel-inventory's stock holds, which an order takes over from its cart; with `discount`,
+//! laravel-discount's code reservations, the same way; and with `shipping`,
+//! laravel-shipping-calculator's option, which an order confirms.
 
+#[cfg(feature = "cart")]
+pub(crate) mod cart;
 #[cfg(feature = "discount")]
 mod discount;
 #[cfg(feature = "inventory")]
 mod inventory;
 pub(crate) mod organization;
+#[cfg(all(feature = "cart", feature = "shipping"))]
+pub(crate) mod shipping;
 
 use crate::Order;
 

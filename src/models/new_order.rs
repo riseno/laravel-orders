@@ -39,6 +39,10 @@ pub struct NewOrder {
     pub(crate) shipping: Option<ShippingMethod>,
     pub(crate) ship_to: Option<Address>,
     pub(crate) bill_to: Option<Address>,
+    /// The checkout it's from, for what placing takes over: the cart's holds, the codes and the
+    /// shipping option.
+    #[cfg(feature = "cart")]
+    pub(crate) checkout: Option<laravel_cart::Checkout>,
 }
 
 /// What a [`NewOrder`] comes to: each line's total, and the order's totals, all in the first
