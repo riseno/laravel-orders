@@ -48,12 +48,12 @@ OrdersServiceProvider::new()                     // migrations, the error render
 
   | Crate | Line | For |
   | --- | --- | --- |
-  | laravel-currency 0.1.1 | `laravel-currency = "0.1"` | `Money` |
-  | laravel-cart 0.1.0 | `laravel-cart = "0.1"` | `cart` |
-  | laravel-inventory 0.1.0 | `laravel-inventory = "0.1"` | `inventory` |
-  | laravel-discount 0.1.0 | `laravel-discount = "0.1"` | `discount` |
-  | laravel-shipping-calculator 0.1.0 | `laravel-shipping-calculator = "0.1"` | `shipping` |
-  | laravel-organization 0.2.2 | `laravel-organization = "0.2"` | `organization` |
+  | laravel-currency 0.2.0 | `laravel-currency = "0.2"` | `Money` |
+  | laravel-cart 0.2.0 | `laravel-cart = "0.2"` | `cart` |
+  | laravel-inventory 0.2.0 | `laravel-inventory = "0.2"` | `inventory` |
+  | laravel-discount 0.2.0 | `laravel-discount = "0.2"` | `discount` |
+  | laravel-shipping-calculator 0.2.0 | `laravel-shipping-calculator = "0.2"` | `shipping` |
+  | laravel-organization 0.3.0 | `laravel-organization = "0.3"` | `organization` |
 - A call without the provider is refused with `Config`: "OrdersServiceProvider isn't registered:
   add providers.add(OrdersServiceProvider::new()) to the application".
 - The outbox tick, `orders:outbox`, runs every second in `serve` on every server.

@@ -94,11 +94,12 @@ impl Numbers {
                     )
                 }
                 // A ULID's last eight characters are random, in Crockford's base 32, which has
-                // no I, L, O or U to misread.
+                // no I, L, O or U to misread. Laravel Rust 0.4 writes a ULID in lowercase; the
+                // number stays uppercase, as 0.1 gave it.
                 (None, NumberFormat::Random) => {
                     let random = laravel::str::ulid().to_string();
                     (
-                        format!("{}{}", prefix("ORD-"), &random[18..]),
+                        format!("{}{}", prefix("ORD-"), random[18..].to_ascii_uppercase()),
                         "ORDERS_NUMBER_FORMAT",
                     )
                 }

@@ -8,7 +8,7 @@ shipping of the shop's other packages.
 ## At a glance
 
 ```toml
-laravel-orders = "0.1"   # features: cart, inventory, discount, shipping, organization
+laravel-orders = "0.2"   # features: cart, inventory, discount, shipping, organization
 ```
 
 ```rust,no_run
@@ -69,12 +69,12 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-orders = "0.1"
+laravel-orders = "0.2"
 # from a cart, with its stock, codes, shipping or shops: features = ["cart", "inventory", "discount", "shipping", "organization"]
-laravel-currency = "0.1"               # Money
+laravel-currency = "0.2"               # Money
 
 [dev-dependencies]
-laravel-orders = { version = "0.1", features = ["testing"] }   # order.expire_now(), for tests only
+laravel-orders = { version = "0.2", features = ["testing"] }   # order.expire_now(), for tests only
 ```
 
 ```rust,no_run
@@ -106,7 +106,7 @@ Application::configure().with_providers(|providers| {
 
 Then `laravel migrate`: the package keeps nine tables, `orders`, `order_lines`, `order_history`,
 `order_payments`, `order_refunds`, `order_refund_lines`, `order_numbers`, `orders_outbox` and
-`orders_inbox`. It needs Laravel Rust 0.3 with a database (SQLite, PostgreSQL or MySQL). Leave out
+`orders_inbox`. It needs Laravel Rust 0.4 with a database (SQLite, PostgreSQL or MySQL); laravel-orders 0.1 is for laravel-rust 0.3. Leave out
 the providers of the features you don't turn on; each package's README says what else it needs.
 
 ## Place an order

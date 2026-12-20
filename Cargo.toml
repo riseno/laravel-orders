@@ -1,6 +1,6 @@
 [package]
 name = "laravel-orders"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Orders for Laravel Rust: a cart checked out once becomes an order with its lines and totals kept, then paid, fulfilled, cancelled and refunded through one state machine that's safe on any number of servers, with stock, codes and shipping from the shop's other packages."
@@ -38,18 +38,18 @@ organization = [
 testing = []
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
-laravel-cart = { version = "0.1", optional = true }
-laravel-currency = "0.1"
-laravel-discount = { version = "0.1", optional = true }
-laravel-inventory = { version = "0.1", optional = true }
-laravel-organization = { version = "0.2", optional = true }
-laravel-shipping-calculator = { version = "0.1", optional = true }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
+laravel-cart = { version = "0.2", optional = true }
+laravel-currency = "0.2"
+laravel-discount = { version = "0.2", optional = true }
+laravel-inventory = { version = "0.2", optional = true }
+laravel-organization = { version = "0.3", optional = true }
+laravel-shipping-calculator = { version = "0.2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

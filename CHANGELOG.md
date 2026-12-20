@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0
+
+Laravel Rust 0.4.0 support. 0.1 is for laravel-rust 0.3.
+
+- Built on `laravel-rust =0.4.0`, `laravel-currency` 0.2 and, behind their features,
+  `laravel-cart`, `laravel-discount`, `laravel-inventory`, `laravel-shipping-calculator` 0.2 and
+  `laravel-organization` 0.3.
+- Forced by 0.4.0: `laravel::str::ulid()` is lowercase, so the random order number
+  (`ORDERS_NUMBER_FORMAT=random`, `ORD-7KQ2M9XA`) is uppercased again to stay as 0.1 gave it, and
+  new event ids (`OrderPlaced::id` and the rest) are lowercase ULIDs. Ids already stored keep their
+  case, and nothing compares them by case.
+- Nothing else needed a fix to build, with the default features and with `--all-features`; the
+  public API is unchanged.
+- `Inbox::once` refuses a `consumer` over 128 characters or an `event_id` over 26 with
+  `Error::Invalid`, before it records anything: on MySQL `insert_or_ignore` cut a longer one and then
+  skipped the work as a repeat of another event's. The order number counter's `insert_or_ignore`
+  takes the organization's id, a scope the package makes (empty or a year) and a number, so it needs
+  no check.
+
 ## 0.1.0
 
 2026-12-15. The first version: orders for Laravel Rust. A cart checked out once becomes an order with
