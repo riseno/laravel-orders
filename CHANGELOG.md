@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+Laravel Rust 0.5.0 support. 0.2 is for laravel-rust 0.4.
+
+- Built on `laravel-rust =0.5.0`, `laravel-currency` 0.3 and, behind their features,
+  `laravel-cart`, `laravel-discount`, `laravel-inventory`, `laravel-shipping-calculator` 0.3 and
+  `laravel-organization` 0.5.
+- Nothing needed a fix to build, with the default features and with `--all-features`; the public
+  API is unchanged.
+- Laravel 0.5 runs a write outside a transaction again after a dropped connection. Every update
+  here either sets fixed values or sits in a transaction, so a repeat changes nothing. The one
+  exception is the outbox's lease (`orders_outbox.attempts`, `locked_until`): a repeated claim finds
+  the row already leased and skips it, so after a drop an event is retried when the lease ends,
+  and its `attempts` can count one more than the deliveries made.
+
 ## 0.2.0
 
 Laravel Rust 0.4.0 support. 0.1 is for laravel-rust 0.3.
