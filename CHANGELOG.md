@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+Laravel Rust 0.7.0 support. For laravel-rust 0.5, stay on 0.3.
+
+- Built on `laravel-rust =0.7.0`, `laravel-currency` 0.4 and, behind their features,
+  `laravel-cart`, `laravel-discount`, `laravel-inventory`, `laravel-shipping-calculator` 0.4 and
+  `laravel-organization` 0.6.
+- Nothing needed a fix to build; the public API is unchanged, and there is no migration. Laravel
+  Rust 0.6 and 0.7 have changes of their own for an app: see its upgrade guide.
+
 ## 0.3.0
 
 Laravel Rust 0.5.0 support. 0.2 is for laravel-rust 0.4.
